@@ -34,47 +34,93 @@ using namespace std;
 #include <include/LatticePruner.h>
 #include <include/util.h>
 #include <include/PhonetisaurusRex.h>
+#include <cctype>
+#include <memory>
+#include <stdexcept>
 using namespace fst;
 
 
 int load_input_file (M2MFstAligner* aligner, string input_file,
              string delim, string s1_char_delim,
-             string s2_char_delim, bool init=false) {
+             string s2_char_delim, bool load_model=false) {
   ifstream infile (input_file.c_str ());
   string line;
   int lines = 0;
+  size_t line_number = 0;
   cerr << "Loading input file: " << input_file << endl;
 
-  if (infile.is_open ()) {
-    while (infile.good ()) {
-      getline (infile, line);
-      if (line.empty ())
-        continue;
-      vector<string> tokens = tokenize_utf8_string (&line, &delim);
-      vector<string> seq1 = tokenize_utf8_string (&tokens.at (0),
-                            &s1_char_delim);
-      vector<string> seq2;
-      if (tokens.size() > 1) {
-        seq2 = tokenize_utf8_string (&tokens.at (1), &s2_char_delim);
-      }
-      if (init == false)
-        aligner->entry2alignfst (seq1, seq2);
-      else
-        aligner->entry2alignfstnoinit (seq1, seq2, 1, line);
-      lines++;
-    }
-    infile.close ();
-  } else {
+  if (!infile.is_open ()) {
     cerr << "Failed to open input file: " << input_file << endl;
     return -1;
   }
 
+  while (getline (infile, line)) {
+    ++line_number;
+    if (line_number == 1 && line.size () >= 3 &&
+        static_cast<unsigned char> (line[0]) == 0xEF &&
+        static_cast<unsigned char> (line[1]) == 0xBB &&
+        static_cast<unsigned char> (line[2]) == 0xBF)
+      line.erase (0, 3);
+    if (!line.empty () && line.back () == '\r')
+      line.pop_back ();
+
+    bool only_whitespace = true;
+    for (char c : line) {
+      if (!std::isspace (static_cast<unsigned char> (c))) {
+        only_whitespace = false;
+        break;
+      }
+    }
+    if (line.empty () || only_whitespace)
+      continue;
+
+    try {
+      vector<string> tokens = tokenize_utf8_string (&line, &delim);
+      if (tokens.size () != 2) {
+        cerr << input_file << ":" << line_number
+             << ": expected exactly 2 columns, got " << tokens.size ()
+             << endl;
+        return -1;
+      }
+      if (tokens[0].empty () || tokens[1].empty ()) {
+        cerr << input_file << ":" << line_number
+             << ": both columns must be non-empty" << endl;
+        return -1;
+      }
+
+      vector<string> seq1 = tokenize_utf8_string (&tokens[0],
+                            &s1_char_delim);
+      vector<string> seq2 = tokenize_utf8_string (&tokens[1],
+                            &s2_char_delim);
+      if (seq1.empty () || seq2.empty ()) {
+        cerr << input_file << ":" << line_number
+             << ": tokenization produced an empty sequence" << endl;
+        return -1;
+      }
+
+      if (load_model == false)
+        aligner->entry2alignfst (seq1, seq2);
+      else
+        aligner->entry2alignfstnoinit (seq1, seq2, 1, line);
+      lines++;
+    } catch (const exception& e) {
+      cerr << input_file << ":" << line_number << ": " << e.what ()
+           << endl;
+      return -1;
+    }
+  }
+
+  if (infile.bad ()) {
+    cerr << "Error reading input file: " << input_file << endl;
+    return -1;
+  }
+  infile.close ();
   return lines;
 }
 
 void write_alignments (M2MFstAligner* aligner, string ofile_name,
-               StdArc::Weight threshold, int nbest,
-               bool fb, bool penalize) {
+               StdArc::Weight threshold, int nbest, bool fb,
+               bool penalize, int path_beam) {
   /*
      Write the raw alignments to a file in text-based corpus format.
 
@@ -88,18 +134,22 @@ void write_alignments (M2MFstAligner* aligner, string ofile_name,
        This approach is best used with simple 1-best.
   */
 
+  if (nbest < 1)
+    throw runtime_error ("--nbest must be at least 1");
+
   //Build us a lattice pruner
   LatticePruner pruner (aligner->penalties, threshold, nbest, fb, penalize);
 
   ofstream ofile (ofile_name.c_str ());
-  VetoSet veto_set_;
-  veto_set_.insert (0);
+  if (!ofile.is_open ())
+    throw runtime_error ("Failed to open output file: " + ofile_name);
+
   for (unsigned int i = 0; i < aligner->fsas.size (); i++) {
     //Map to Tropical semiring
-    VectorFst<StdArc>* tfst = new VectorFst<StdArc> ();
-    ArcMap (aligner->fsas.at (i), tfst, LogToStdMapper ());
-    pruner.prune_fst (tfst);
-    RmEpsilon (tfst);
+    VectorFst<StdArc> tfst;
+    ArcMap (aligner->fsas.at (i), &tfst, LogToStdMapper ());
+    pruner.prune_fst (&tfst);
+    RmEpsilon (&tfst);
     //Skip empty results.  This should only happen
     // in the following situations:
     //  1. seq1_del=false && len(seq1)<len(seq2)
@@ -110,14 +160,14 @@ void write_alignments (M2MFstAligner* aligner, string ofile_name,
     // user params didn't allow us to.
     //Probably better to insert these where necessary
     // during initialization, regardless of user prefs.
-    if (tfst->NumStates () > 0) {
-      StdArc::Weight weight_threshold = 99;
+    if (tfst.NumStates () > 0) {
+      StdArc::Weight weight_threshold = StdArc::Weight::Zero ();
       StdArc::StateId state_threshold = kNoStateId;
       AnyArcFilter<StdArc> arc_filter;
       vector<StdArc::Weight> distance;
       VectorFst<StdArc> ofst;
 
-      AutoQueue<StdArc::StateId> state_queue (*tfst, &distance, arc_filter);
+      AutoQueue<StdArc::StateId> state_queue (tfst, &distance, arc_filter);
       IdentityPathFilter<StdArc> path_filter;
 
       ShortestPathOptions<StdArc, AutoQueue<StdArc::StateId>,
@@ -125,21 +175,26 @@ void write_alignments (M2MFstAligner* aligner, string ofile_name,
     opts (&state_queue, arc_filter, nbest, false, false,
           kDelta, false, weight_threshold,
           state_threshold);
-      ShortestPathSpecialized (*tfst, &ofst, &distance,
-                   &path_filter, 10000, opts);
-      for (size_t i = 0; i < path_filter.ordered_paths.size (); i++) {
-    const vector<int>& path = path_filter.ordered_paths[i];
-    for (size_t j = 0; j < path.size (); j++) {
-      ofile << aligner->isyms->Find (path [j]);
-      if (j < path.size () - 1)
-        ofile << " ";
-    }
-    ofile << "\n";
+      ShortestPathSpecialized (tfst, &ofst, &distance,
+                   &path_filter, path_beam, opts);
+      for (size_t p = 0; p < path_filter.ordered_paths.size (); p++) {
+        const vector<int>& path = path_filter.ordered_paths[p];
+        for (size_t j = 0; j < path.size (); j++) {
+          string token = aligner->isyms->Find (path [j]);
+          if (token == "")
+            throw runtime_error ("Failed to map output label to symbol");
+          ofile << token;
+          if (j < path.size () - 1)
+            ofile << " ";
+        }
+        ofile << "\n";
       }
     }
-    delete tfst;
   }
 
+  if (!ofile.good ())
+    throw runtime_error ("Error writing output file: " + ofile_name);
+  ofile.close ();
   return;
 }
 
@@ -159,12 +214,14 @@ void compileNBestFarArchive (M2MFstAligner* aligner,
   string key_prefix = "";
   string key_suffix = "";
   string key        = "";
-  char   keybuf[16];
+  char   keybuf[32];
   int32_t  generate_keys = 7; //Suitable for up to several million lattices
   bool   set_syms = false; //Have we set the isyms successfully yet??
   //Build us a FarWriter to compile the archive
   FarWriter<StdArc> *far_writer = \
     FarWriter<StdArc>::Create (far_name);
+  if (far_writer == nullptr)
+    throw runtime_error ("Failed to create FAR archive: " + far_name);
   //Build us a lattice pruner
   LatticePruner pruner (aligner->penalties, threshold, nbest, fb, penalize);
 
@@ -212,7 +269,8 @@ void compileNBestFarArchive (M2MFstAligner* aligner,
       set_syms = true;
     }
 
-    sprintf (keybuf, "%0*d", generate_keys, i+1);
+    snprintf (keybuf, sizeof (keybuf), "%0*d", generate_keys,
+              static_cast<int> (i + 1));
     key = keybuf;
 
     //Write the final result to the FARchive
@@ -257,73 +315,108 @@ DEFINE_string (s1_char_delim, "",  "Sequence one input delimeter." );
 DEFINE_string (s2_char_delim, " ",  "Sequence two input delimeter." );
 DEFINE_string (model_file, "", "FST-format alignment model to load." );
 DEFINE_string (write_model, "", "Write out the alignment model in OpenFst format to filename." );
-DEFINE_double (thresh, 1e-10, "Delta threshold for EM training termination." );
-DEFINE_double (pthresh, -99, "Pruning threshold.  Use to prune unlikely N-best candidates when using multiple alignments.");
+DEFINE_double (thresh, 1e-10, "Log-likelihood convergence threshold for EM training. Set <= 0 to disable early stopping." );
+DEFINE_double (pthresh, 0.0, "Pruning threshold. Use a positive value to prune unlikely N-best candidates; values <= 0 disable pruning." );
+DEFINE_int32 (path_beam, 10000, "Beam size (maximum path expansions per state) for N-best path extraction.");
+DEFINE_string (unknown_policy, "error", "Policy for unseen alignment units when loading a model: error or floor.");
+DEFINE_double (unknown_weight, 10.0, "Log-domain cost assigned to unseen alignment units when --unknown_policy=floor.");
 
 int main( int argc, char* argv[] ){
   cerr << "GitRevision: " << GIT_REVISION << endl;
   string usage = "phonetisaurus-align --input=dictionary --ofile=corpus.\n\n Usage: ";
   set_new_handler (FailedNewHandler);
   PhonetisaurusSetFlags (usage.c_str(), &argc, &argv, false);
-  M2MFstAligner aligner;
 
-  if (FST_FLAGS_load_model == true) {
-    aligner = *(new M2MFstAligner (FST_FLAGS_model_file, FST_FLAGS_penalize,
-                   FST_FLAGS_penalize_em, FST_FLAGS_restrict));
-    switch (load_input_file (&aligner, FST_FLAGS_input, FST_FLAGS_delim,
-                 FST_FLAGS_s1_char_delim, FST_FLAGS_s2_char_delim,
-                 FST_FLAGS_load_model)) {
-    case 0:
-      cerr << "Please provide a valid input file." << endl;
-    case -1:
-      return -1;
-    }
-  } else {
-    aligner = *(new M2MFstAligner (FST_FLAGS_seq1_del, FST_FLAGS_seq2_del,
-                   FST_FLAGS_seq1_max, FST_FLAGS_seq2_max,
-                   FST_FLAGS_seq1_sep, FST_FLAGS_seq2_sep,
-                   FST_FLAGS_s1s2_sep, FST_FLAGS_eps, FST_FLAGS_skip,
-                   FST_FLAGS_penalize, FST_FLAGS_penalize_em,
-                   FST_FLAGS_restrict, FST_FLAGS_grow
-                   ));
-    switch (load_input_file (&aligner, FST_FLAGS_input, FST_FLAGS_delim,
-                 FST_FLAGS_s1_char_delim, FST_FLAGS_s2_char_delim,
-                 FST_FLAGS_load_model)) {
-    case 0:
-      cerr << "Please provide a valid input file." << endl;
-    case -1:
-      return -1;
-    }
+  try {
+    if (FST_FLAGS_input.empty ())
+      throw runtime_error ("--input is required");
+    if (FST_FLAGS_ofile.empty ())
+      throw runtime_error ("--ofile is required");
+    if (FST_FLAGS_seq1_max < 1 || FST_FLAGS_seq2_max < 1)
+      throw runtime_error ("--seq1_max and --seq2_max must be at least 1");
+    if (FST_FLAGS_iter < 1)
+      throw runtime_error ("--iter must be at least 1");
+    if (FST_FLAGS_nbest < 1)
+      throw runtime_error ("--nbest must be at least 1");
+    if (FST_FLAGS_path_beam < 1)
+      throw runtime_error ("--path_beam must be at least 1");
+    if (FST_FLAGS_unknown_policy != "error" &&
+        FST_FLAGS_unknown_policy != "floor")
+      throw runtime_error ("--unknown_policy must be 'error' or 'floor'");
+    if (FST_FLAGS_unknown_weight < 0.0)
+      throw runtime_error ("--unknown_weight must be non-negative");
 
-    cerr << "Starting EM..." << endl;
-    aligner.maximization (false);
-    cerr << "Finished first iter..." << endl;
-    for (int i = 1; i <= FST_FLAGS_iter; i++) {
-      cerr << "Iteration: " << i << " Change: ";
-      aligner.expectation ();
-      cerr << aligner.maximization (false) << endl;
+    bool unknown_floor = FST_FLAGS_unknown_policy == "floor";
+    unique_ptr<M2MFstAligner> aligner;
+    if (FST_FLAGS_load_model) {
+      aligner.reset (new M2MFstAligner (
+          FST_FLAGS_model_file, FST_FLAGS_penalize,
+          FST_FLAGS_penalize_em, FST_FLAGS_restrict,
+          unknown_floor, FST_FLAGS_unknown_weight));
+    } else {
+      aligner.reset (new M2MFstAligner (
+          FST_FLAGS_seq1_del, FST_FLAGS_seq2_del,
+          FST_FLAGS_seq1_max, FST_FLAGS_seq2_max,
+          FST_FLAGS_seq1_sep, FST_FLAGS_seq2_sep,
+          FST_FLAGS_s1s2_sep, FST_FLAGS_eps, FST_FLAGS_skip,
+          FST_FLAGS_penalize, FST_FLAGS_penalize_em,
+          FST_FLAGS_restrict, FST_FLAGS_grow));
     }
 
-    cerr << "Last iteration: " << endl;
-    aligner.expectation ();
-    aligner.maximization (true);
+    int loaded = load_input_file (aligner.get (), FST_FLAGS_input,
+                   FST_FLAGS_delim, FST_FLAGS_s1_char_delim,
+                   FST_FLAGS_s2_char_delim, FST_FLAGS_load_model);
+    if (loaded < 0)
+      return 1;
+    if (loaded == 0)
+      throw runtime_error ("Input file contains no valid entries: " +
+                           FST_FLAGS_input);
+
+    if (!FST_FLAGS_load_model) {
+      cerr << "Starting EM..." << endl;
+      aligner->maximization (false);
+      cerr << "Finished first iter..." << endl;
+      int iterations_run = 0;
+      for (int i = 1; i <= FST_FLAGS_iter; i++) {
+        aligner->expectation ();
+        float change = aligner->maximization (false);
+        cerr << "Iteration: " << i
+             << (i > 1 ? " LogLikChange: " : " LogLikChange: (first) ")
+             << change << endl;
+        iterations_run = i;
+        if (i > 1 && FST_FLAGS_thresh > 0.0 &&
+            change < FST_FLAGS_thresh) {
+          cerr << "Converged after iteration " << i << endl;
+          break;
+        }
+      }
+      cerr << "Last iteration: " << iterations_run << endl;
+      aligner->expectation ();
+      aligner->maximization (true);
+    }
+
+    TropicalWeight pthresh = FST_FLAGS_pthresh > 0.0
+      ? TropicalWeight (static_cast<float> (FST_FLAGS_pthresh))
+      : TropicalWeight::Zero ();
+
+    if (FST_FLAGS_write_model.compare ("") != 0) {
+      cerr << "Writing alignment model in OpenFst format to file: "
+       << FST_FLAGS_write_model << endl;
+      aligner->write_model (FST_FLAGS_write_model);
+    }
+
+    if (FST_FLAGS_lattice == true)
+      compileNBestFarArchive (aligner.get (), &aligner->fsas,
+                  FST_FLAGS_ofile, pthresh,
+                  FST_FLAGS_nbest, FST_FLAGS_fb, FST_FLAGS_penalize);
+    else
+      write_alignments (aligner.get (), FST_FLAGS_ofile, pthresh,
+                FST_FLAGS_nbest, FST_FLAGS_fb, FST_FLAGS_penalize,
+                FST_FLAGS_path_beam);
+  } catch (const exception& e) {
+    cerr << "Error: " << e.what () << endl;
+    return 1;
   }
-
-  StdArc::Weight pthresh = FST_FLAGS_pthresh == -99.0
-    ? LogWeight::Zero().Value()
-    : FST_FLAGS_pthresh;
-  if (FST_FLAGS_write_model.compare ("") != 0) {
-    cerr << "Writing alignment model in OpenFst format to file: "
-     << FST_FLAGS_write_model << endl;
-    aligner.write_model (FST_FLAGS_write_model);
-  }
-
-  if (FST_FLAGS_lattice == true)
-    compileNBestFarArchive (&aligner, &aligner.fsas, FST_FLAGS_ofile, pthresh,
-                FST_FLAGS_nbest, FST_FLAGS_fb, FST_FLAGS_penalize);
-  else
-    write_alignments (&aligner, FST_FLAGS_ofile, pthresh, FST_FLAGS_nbest,
-              FST_FLAGS_fb, FST_FLAGS_penalize);
 
   return 0;
 }

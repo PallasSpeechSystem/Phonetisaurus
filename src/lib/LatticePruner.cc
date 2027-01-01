@@ -32,6 +32,10 @@
 using namespace std;
 #include "include/LatticePruner.h"
 
+namespace {
+constexpr double kForbiddenPenalty = 999.0;
+}
+
 
 LatticePruner::LatticePruner( ){
   //Default constructor
@@ -53,9 +57,9 @@ LatticePruner::LatticePruner( TropicalWeight _beam, int _nbest, bool _fb ) {
   penalize = false;
 }
 
-void LatticePruner::prune_fst( VectorFst<StdArc>* fst ){
+void LatticePruner::preprocess_fst( VectorFst<StdArc>* fst ){
   /*
-    Apply several optional pruning heuristics to the lattice.
+    Apply penalization, forward-backward reweighting and beam pruning.
   */
   if( penalize==true )
     _penalize_arcs( fst );
@@ -63,22 +67,18 @@ void LatticePruner::prune_fst( VectorFst<StdArc>* fst ){
   if( fb==true )
     _forward_backward( fst );
 
-  if( nbest==1 ){
-    //If N=1 then all the remaining stuff is a waste of time.
-    //This is because the pruning heuristics are all computed
-    // *relative* to the 1-best hypothesis.  
-    //This is in contrast LMBR and arc penalization.
-    *fst = _nbest_prune( fst );
-    return;
-  }
-
-
-  if( beam.Value() != LogWeight::Zero() )
+  if( beam != TropicalWeight::Zero() )
     Prune( fst, beam );
+}
 
-  if( nbest > 1 )
+void LatticePruner::prune_fst( VectorFst<StdArc>* fst ){
+  /*
+    Apply several optional pruning heuristics to the lattice and extract
+    the requested N-best paths.
+  */
+  preprocess_fst( fst );
+  if( nbest > 0 )
     *fst = _nbest_prune( fst );
-
   return;
 }
 
@@ -150,17 +150,20 @@ void LatticePruner::_penalize_arcs( VectorFst<StdArc>* fst ){
     StdArc::StateId q = siter.Value();
     for( MutableArcIterator<VectorFst<StdArc> > aiter(fst,q); !aiter.Done(); aiter.Next() ){
       StdArc     arc = aiter.Value();
-      LabelDatum* ld = &penalties[arc.ilabel];
+      LabelData::iterator pit = penalties.find(arc.ilabel);
+      if( pit == penalties.end() )
+        continue;
+      const LabelDatum& ld = pit->second;
 
-      if( ld->lhs>1 && ld->rhs>1 ){
-        arc.weight = 999; 
-      }else{
-        arc.weight = arc.weight.Value() * ld->max;
+      if( ld.lhs>1 && ld.rhs>1 ){
+        arc.weight = kForbiddenPenalty;
+      }else if( ld.max > 0 ){
+        arc.weight = arc.weight.Value() * ld.max;
       }
       if( arc.weight == LogWeight::Zero() )
-        arc.weight = 999;
+        arc.weight = kForbiddenPenalty;
       if( arc.weight != arc.weight )
-        arc.weight = 999;
+        arc.weight = kForbiddenPenalty;
       aiter.SetValue(arc);
     }
   }

@@ -76,6 +76,8 @@ class M2MFstAligner {
   bool penalize_em;
   bool restrict;
   bool grow;
+  bool unknown_floor;
+  double unknown_weight;
 
   // vector<LogWeight> alpha, beta;
   // This will be used during decoding to clean the paths
@@ -94,9 +96,16 @@ class M2MFstAligner {
   LabelData penalties;
   LogWeight total;
   LogWeight prevTotal;
+  double log_likelihood_;
+  double prev_log_likelihood_;
+  bool has_prev_log_likelihood_;
+  bool expectation_ran_;
 
   // Constructors
   M2MFstAligner ();
+  ~M2MFstAligner ();
+  M2MFstAligner (const M2MFstAligner&) = delete;
+  M2MFstAligner& operator= (const M2MFstAligner&) = delete;
   // Train from scratch using a dictionary
   M2MFstAligner (bool seq1_del, bool seq2_del, unsigned int seq1_max,
                  unsigned int seq2_max,
@@ -105,7 +114,8 @@ class M2MFstAligner {
                  bool penalize_em, bool restrict, bool grow);
   // We've already got a model to go on
   M2MFstAligner (string model_file, bool penalize, bool penalize_em,
-                 bool restrict);
+                 bool restrict, bool unknown_floor = false,
+                 double unknown_weight = 10.0);
 
   // Write an aligner model to disk.  Critical info is stored in the
   //  the symbol table so that it can be restored when the model is loaded.
@@ -124,11 +134,11 @@ class M2MFstAligner {
   void entry2alignfst (vector<string> seq1, vector<string> seq2);
   void entry2alignfstnoinit (vector<string> seq1, vector<string> seq2,
                              int nbest, string lattice = "");
-  void _conditional_max (bool x_given_y);
   // The expectation routines
   void expectation ();
 
-  // The maximization routine.  Returns the change since the last iteration
+  // The maximization routine.  Returns the change in log-likelihood since
+  // the previous expectation step (0.0 before the first comparison exists).
   float maximization (bool lastiter);
 
   // Precompute the label and subsequence lengths for all possible alignment

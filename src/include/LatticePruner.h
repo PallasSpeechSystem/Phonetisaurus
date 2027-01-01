@@ -64,6 +64,9 @@ class LatticePruner {
   LatticePruner (TropicalWeight _beam, int _nbest, bool _fb);
 
   void prune_fst (VectorFst<StdArc>* fst);
+  // Apply penalization, forward-backward reweighting and beam pruning,
+  // without extracting the N-best paths.
+  void preprocess_fst (VectorFst<StdArc>* fst);
 
  private:
   VectorFst<StdArc> _nbest_prune (VectorFst<StdArc>* fst);
