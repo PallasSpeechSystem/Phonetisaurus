@@ -78,6 +78,11 @@ class M2MFstAligner {
   bool grow;
   bool unknown_floor;
   double unknown_weight;
+  double smoothing;
+  double penalty_delete;
+  double penalty_insert;
+  double penalty_substitute;
+  unsigned int grow_max;
 
   // vector<LogWeight> alpha, beta;
   // This will be used during decoding to clean the paths
@@ -85,6 +90,7 @@ class M2MFstAligner {
   // OpenFst stuff
   // These will be overwritten after each FST construction
   vector<VectorFst<LogArc> > fsas;
+  vector<double> entry_weights;
 
   // This will be maintained for the life of object
   // These symbol tables will be maintained entire life of
@@ -131,9 +137,11 @@ class M2MFstAligner {
                             vector<string>* seq2);
 
   // Initialize all of the training data
-  void entry2alignfst (vector<string> seq1, vector<string> seq2);
+  void entry2alignfst (vector<string> seq1, vector<string> seq2,
+                       double weight = 1.0);
   void entry2alignfstnoinit (vector<string> seq1, vector<string> seq2,
-                             int nbest, string lattice = "");
+                             int nbest, string lattice = "",
+                             double weight = 1.0);
   // The expectation routines
   void expectation ();
 

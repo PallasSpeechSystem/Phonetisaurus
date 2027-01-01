@@ -54,12 +54,16 @@ class LatticePruner {
   int               nbest;
   bool              fb;
   TropicalWeight    beam;
+  double            penalty_delete;
+  double            penalty_insert;
+  double            penalty_substitute;
 
   // Constructors
   LatticePruner ();
   // Used with M2MFstAligner we should have a symbol-based penalty model to use
   LatticePruner (LabelData _penalties, TropicalWeight _beam, int _nbest,
-                 bool _fb, bool _penalize);
+                 bool _fb, bool _penalize, double penalty_delete = 0.0,
+                 double penalty_insert = 0.0, double penalty_substitute = 0.0);
   // Otherwise just use an arbitrary lattice/WFST so no penalizing
   LatticePruner (TropicalWeight _beam, int _nbest, bool _fb);
 

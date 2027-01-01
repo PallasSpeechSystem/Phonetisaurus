@@ -56,6 +56,7 @@ EXTRA_DIST=               	                       			  \
         $(srcdir)/test/g014b2b/g014b2b.ref				  \
         $(srcdir)/test/g014b2b/g014b2b.train				  \
         $(srcdir)/test/g014b2b/g014b2b.words				  \
+        $(srcdir)/test/align/test_aligner.py				  \
         $(srcdir)/test/check-nbest-wer.py
 
 

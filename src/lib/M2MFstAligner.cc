@@ -31,6 +31,7 @@
  */
 using namespace std;
 #include "include/M2MFstAligner.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -44,7 +45,9 @@ constexpr double kForbiddenPenalty = 99.0;
 M2MFstAligner::M2MFstAligner ()
   : seq1_del (false), seq2_del (false), seq1_max (0), seq2_max (0),
     penalize (false), penalize_em (false), restrict (false), grow (false),
-    unknown_floor (false), unknown_weight (10.0), isyms (nullptr),
+    unknown_floor (false), unknown_weight (10.0), smoothing (0.0),
+    penalty_delete (0.0), penalty_insert (0.0), penalty_substitute (0.0),
+    grow_max (0), isyms (nullptr),
     log_likelihood_ (0.0), prev_log_likelihood_ (0.0),
     has_prev_log_likelihood_ (false), expectation_ran_ (false) {
   //Default constructor
@@ -64,9 +67,11 @@ M2MFstAligner::M2MFstAligner (bool seq1_del, bool seq2_del,
     seq2_max (seq2_max), seq1_sep (seq1_sep), seq2_sep (seq2_sep),
     s1s2_sep (s1s2_sep), eps (eps), skip (skip), penalize (penalize),
     penalize_em (penalize_em), restrict (restrict), grow (grow),
-    unknown_floor (false), unknown_weight (10.0),
-    isyms (nullptr), log_likelihood_ (0.0), prev_log_likelihood_ (0.0),
-    has_prev_log_likelihood_ (false), expectation_ran_ (false) {
+    unknown_floor (false), unknown_weight (10.0), smoothing (0.0),
+    penalty_delete (0.0), penalty_insert (0.0), penalty_substitute (0.0),
+    grow_max (0), isyms (nullptr), log_likelihood_ (0.0),
+    prev_log_likelihood_ (0.0), has_prev_log_likelihood_ (false),
+    expectation_ran_ (false) {
 
   //Base constructor.  Determine whether or not to allow deletions in
   //seq1 and seq2 as well as the maximum allowable subsequence size.
@@ -101,9 +106,11 @@ M2MFstAligner::M2MFstAligner (string model_file, bool penalize,
   : seq1_del (false), seq2_del (false), seq1_max (0), seq2_max (0),
     penalize (penalize), penalize_em (penalize_em), restrict (restrict),
     grow (false), unknown_floor (unknown_floor),
-    unknown_weight (unknown_weight), isyms (nullptr),
-    log_likelihood_ (0.0), prev_log_likelihood_ (0.0),
-    has_prev_log_likelihood_ (false), expectation_ran_ (false) {
+    unknown_weight (unknown_weight), smoothing (0.0),
+    penalty_delete (0.0), penalty_insert (0.0), penalty_substitute (0.0),
+    grow_max (0), isyms (nullptr), log_likelihood_ (0.0),
+    prev_log_likelihood_ (0.0), has_prev_log_likelihood_ (false),
+    expectation_ran_ (false) {
   /*
     Initialize the aligner with a previously trained model.
     The model requires that the first several symbols in the
@@ -186,12 +193,16 @@ void M2MFstAligner::expectation () {
   //#pragma omp parallel for
   log_likelihood_ = 0.0;
   for (unsigned int i = 0; i < fsas.size (); i++) {
+    const double weight =
+      i < entry_weights.size () ? entry_weights [i] : 1.0;
+    const LogWeight weight_scale (
+      static_cast<float> (-std::log (weight)));
     //Compute Forward and Backward probabilities
     vector<LogWeight> alpha, beta;
     ShortestDistance (fsas.at (i), &alpha);
     ShortestDistance (fsas.at (i), &beta, true);
     if (!beta.empty () && std::isfinite (beta[0].Value ()))
-      log_likelihood_ += -static_cast<double> (beta[0].Value ());
+      log_likelihood_ += -static_cast<double> (beta[0].Value ()) * weight;
 
     //Compute the normalized Gamma probabilities and
     // update our running tally
@@ -201,10 +212,10 @@ void M2MFstAligner::expectation () {
       for (ArcIterator<VectorFst<LogArc> > aiter (fsas.at (i), q);
            !aiter.Done (); aiter.Next ()) {
         const LogArc& arc = aiter.Value ();
-        const LogWeight& gamma = Divide (
+        const LogWeight gamma = Times (Divide (
                                    Times (Times (alpha [q], arc.weight),
                                    beta [arc.nextstate]), beta [0]
-                                 );
+                                 ), weight_scale);
         // Check for any BadValue results, otherwise add to the tally.
         // We call this 'prev_alignment_model' which may seem misleading, but
         // this conventions leads to 'alignment_model' being the final version.
@@ -238,11 +249,44 @@ float M2MFstAligner::maximization (bool lastiter) {
     expectation_ran_ = false;
   }
   prevTotal = total;
-  for (map<LogArc::Label,LogWeight>::iterator it =
-         prev_alignment_model.begin ();
-       it != prev_alignment_model.end (); it++) {
-    alignment_model [(*it).first] = Divide ((*it).second, total);
-    (*it).second = LogWeight::Zero ();
+  if (smoothing > 0.0 && std::isfinite (total.Value ())) {
+    const double total_count =
+      std::exp (-static_cast<double> (total.Value ()));
+    size_t vocab = 0;
+    for (map<LogArc::Label,LogWeight>::iterator it =
+           prev_alignment_model.begin ();
+         it != prev_alignment_model.end (); it++)
+      ++vocab;
+    const double denom = total_count + smoothing * static_cast<double> (vocab);
+    for (map<LogArc::Label,LogWeight>::iterator it =
+           prev_alignment_model.begin ();
+         it != prev_alignment_model.end (); it++) {
+      double count = std::isfinite (it->second.Value ())
+        ? std::exp (-static_cast<double> (it->second.Value ()))
+        : 0.0;
+      double prob = denom > 0.0 ? (count + smoothing) / denom : 0.0;
+      alignment_model [it->first] =
+        LogWeight (prob > 0.0 ? static_cast<float> (-std::log (prob))
+                              : kForbiddenPenalty);
+      it->second = LogWeight::Zero ();
+    }
+  } else if (smoothing > 0.0) {
+    for (map<LogArc::Label,LogWeight>::iterator it =
+           prev_alignment_model.begin ();
+         it != prev_alignment_model.end (); it++) {
+      const size_t vocab = prev_alignment_model.size ();
+      const double prob = 1.0 / std::max<size_t> (vocab, 1);
+      alignment_model [it->first] =
+        LogWeight (static_cast<float> (-std::log (prob)));
+      it->second = LogWeight::Zero ();
+    }
+  } else {
+    for (map<LogArc::Label,LogWeight>::iterator it =
+           prev_alignment_model.begin ();
+         it != prev_alignment_model.end (); it++) {
+      alignment_model [(*it).first] = Divide ((*it).second, total);
+      (*it).second = LogWeight::Zero ();
+    }
   }
 
   for (unsigned int i = 0; i < fsas.size(); i++) {
@@ -253,20 +297,23 @@ float M2MFstAligner::maximization (bool lastiter) {
        !aiter.Done (); aiter.Next ()) {
         LogArc arc = aiter.Value ();
 
+        arc.weight = alignment_model [arc.ilabel];
         if (penalize_em == true) {
           LabelData::iterator pit = penalties.find (arc.ilabel);
           if (pit != penalties.end ()) {
             const LabelDatum& ld = pit->second;
-            if (ld.lhs > 1 && ld.rhs > 1) {
-              arc.weight = kForbiddenPenalty;
-            } else if (ld.lhsE == false && ld.rhsE == false) {
-              arc.weight = arc.weight.Value () * ld.tot;
-            }
+            double w;
+            if (ld.lhs > 1 && ld.rhs > 1)
+              w = kForbiddenPenalty;
+            else
+              w = ApplyAlignmentPenalty (
+                arc.weight.Value (), ld, true, penalty_delete,
+                penalty_insert, penalty_substitute);
+            if (w == LogWeight::Zero ().Value () || !std::isfinite (w) ||
+                w != w)
+              w = kForbiddenPenalty;
+            arc.weight = LogWeight (static_cast<float> (w));
           }
-          if (arc.weight == LogWeight::Zero () || arc.weight != arc.weight)
-            arc.weight = kForbiddenPenalty;
-        } else {
-          arc.weight = alignment_model [arc.ilabel];
         }
         aiter.SetValue (arc);
       }
@@ -385,10 +432,27 @@ void M2MFstAligner::Sequences2FST (VectorFst<LogArc>* fst,
   int s2m = seq2_max;
   Sequences2FST (fst, s1m, s2m, seq1, seq2);
   while (grow == true && fst->NumStates () == 0) {
+    const bool can_grow1 = grow_max == 0 || s1m < static_cast<int> (grow_max);
+    const bool can_grow2 = grow_max == 0 || s2m < static_cast<int> (grow_max);
+    if (!can_grow1 && !can_grow2) {
+      cerr << "Alignment failed: grow_max=" << grow_max
+           << " reached without a valid path for '"
+           << vec2str (*seq1, seq1_sep) << "' -> '"
+           << vec2str (*seq2, seq2_sep) << "'" << endl;
+      break;
+    }
     fst->DeleteStates ();
-    s1m += 1;
-    s2m += 1;
+    if (can_grow1 && (!can_grow2 || s1m <= s2m))
+      s1m += 1;
+    else
+      s2m += 1;
     Sequences2FST (fst, s1m, s2m, seq1, seq2);
+    if (fst->NumStates () > 0) {
+      cerr << "Grew alignment maxima to seq1_max=" << s1m
+           << ", seq2_max=" << s2m << " for '"
+           << vec2str (*seq1, seq1_sep) << "' -> '"
+           << vec2str (*seq2, seq2_sep) << "'" << endl;
+    }
   }
 
   //Only add arcs that are in the FINAL fst to the model
@@ -516,17 +580,20 @@ void M2MFstAligner::Sequences2FSTNoInit (VectorFst<LogArc>* fst,
 }
 
 //Build the composed alignment FST and add it to the list of training data
-void M2MFstAligner::entry2alignfst (vector<string> seq1, vector<string> seq2) {
+void M2MFstAligner::entry2alignfst (vector<string> seq1, vector<string> seq2,
+                                    double weight) {
   VectorFst<LogArc> fst;
   Sequences2FST (&fst, &seq1, &seq2);
   fsas.push_back (fst);
+  entry_weights.push_back (weight);
 
   return;
 }
 
 void M2MFstAligner::entry2alignfstnoinit (vector<string> seq1,
                                           vector<string> seq2,
-                                          int nbest, string lattice) {
+                                          int nbest, string lattice,
+                                          double weight) {
   /*
     There is a pre-trained alignment model, so just use the model
     parameters to weight the alignment arcs. This could probably be
@@ -535,6 +602,7 @@ void M2MFstAligner::entry2alignfstnoinit (vector<string> seq1,
   VectorFst<LogArc> fst;
   Sequences2FSTNoInit (&fst, &seq1, &seq2);
   fsas.push_back (fst);
+  entry_weights.push_back (weight);
 
   return;
 }

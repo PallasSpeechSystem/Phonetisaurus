@@ -31,6 +31,7 @@
  */
 using namespace std;
 #include "include/LatticePruner.h"
+#include <cmath>
 
 namespace {
 constexpr double kForbiddenPenalty = 999.0;
@@ -41,12 +42,15 @@ LatticePruner::LatticePruner( ){
   //Default constructor
 }
 
-LatticePruner::LatticePruner( LabelData _penalties, TropicalWeight _beam, int _nbest, bool _fb, bool _penalize ) {
+LatticePruner::LatticePruner( LabelData _penalties, TropicalWeight _beam, int _nbest, bool _fb, bool _penalize, double _penalty_delete, double _penalty_insert, double _penalty_substitute ) {
   penalties = _penalties;
   penalize  = _penalize;
   beam      = _beam;
   nbest     = _nbest;
   fb        = _fb;
+  penalty_delete = _penalty_delete;
+  penalty_insert = _penalty_insert;
+  penalty_substitute = _penalty_substitute;
 }
 
 LatticePruner::LatticePruner( TropicalWeight _beam, int _nbest, bool _fb ) {
@@ -55,13 +59,17 @@ LatticePruner::LatticePruner( TropicalWeight _beam, int _nbest, bool _fb ) {
   nbest    = _nbest;
   fb       = _fb;
   penalize = false;
+  penalty_delete = 0.0;
+  penalty_insert = 0.0;
+  penalty_substitute = 0.0;
 }
 
 void LatticePruner::preprocess_fst( VectorFst<StdArc>* fst ){
   /*
     Apply penalization, forward-backward reweighting and beam pruning.
   */
-  if( penalize==true )
+  if( penalize || penalty_delete > 0.0 || penalty_insert > 0.0 ||
+      penalty_substitute > 0.0 )
     _penalize_arcs( fst );
 
   if( fb==true )
@@ -154,16 +162,17 @@ void LatticePruner::_penalize_arcs( VectorFst<StdArc>* fst ){
       if( pit == penalties.end() )
         continue;
       const LabelDatum& ld = pit->second;
-
-      if( ld.lhs>1 && ld.rhs>1 ){
-        arc.weight = kForbiddenPenalty;
-      }else if( ld.max > 0 ){
-        arc.weight = arc.weight.Value() * ld.max;
-      }
-      if( arc.weight == LogWeight::Zero() )
-        arc.weight = kForbiddenPenalty;
-      if( arc.weight != arc.weight )
-        arc.weight = kForbiddenPenalty;
+      double w;
+      if( penalize && ld.lhs > 1 && ld.rhs > 1 )
+        w = kForbiddenPenalty;
+      else
+        w = ApplyAlignmentPenalty(arc.weight.Value(), ld, penalize,
+                                  penalty_delete, penalty_insert,
+                                  penalty_substitute);
+      if( penalize &&
+          (w == LogWeight::Zero().Value() || !std::isfinite(w) || w != w) )
+        w = kForbiddenPenalty;
+      arc.weight = static_cast<float>(w);
       aiter.SetValue(arc);
     }
   }

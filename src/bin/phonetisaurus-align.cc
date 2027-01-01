@@ -34,18 +34,46 @@ using namespace std;
 #include <include/LatticePruner.h>
 #include <include/util.h>
 #include <include/PhonetisaurusRex.h>
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 using namespace fst;
 
 
+namespace {
+struct InputEntry {
+  string key;
+  vector<string> seq1;
+  vector<string> seq2;
+  double weight;
+  size_t line_number;
+};
+
+double parse_entry_weight (const string& text) {
+  size_t consumed = 0;
+  double weight = 0.0;
+  try {
+    weight = std::stod (text, &consumed);
+  } catch (const exception&) {
+    throw runtime_error ("invalid weight '" + text +
+                         "' (expected a finite number > 0)");
+  }
+  if (consumed != text.size () || !std::isfinite (weight) || weight <= 0.0)
+    throw runtime_error ("invalid weight '" + text +
+                         "' (expected a finite number > 0)");
+  return weight;
+}
+}
+
 int load_input_file (M2MFstAligner* aligner, string input_file,
              string delim, string s1_char_delim,
-             string s2_char_delim, bool load_model=false) {
+             string s2_char_delim, bool load_model=false,
+             bool normalize_pronunciations=false) {
   ifstream infile (input_file.c_str ());
   string line;
-  int lines = 0;
   size_t line_number = 0;
   cerr << "Loading input file: " << input_file << endl;
 
@@ -54,6 +82,7 @@ int load_input_file (M2MFstAligner* aligner, string input_file,
     return -1;
   }
 
+  vector<InputEntry> entries;
   while (getline (infile, line)) {
     ++line_number;
     if (line_number == 1 && line.size () >= 3 &&
@@ -76,9 +105,9 @@ int load_input_file (M2MFstAligner* aligner, string input_file,
 
     try {
       vector<string> tokens = tokenize_utf8_string (&line, &delim);
-      if (tokens.size () != 2) {
+      if (tokens.size () != 2 && tokens.size () != 3) {
         cerr << input_file << ":" << line_number
-             << ": expected exactly 2 columns, got " << tokens.size ()
+             << ": expected 2 or 3 columns, got " << tokens.size ()
              << endl;
         return -1;
       }
@@ -97,12 +126,9 @@ int load_input_file (M2MFstAligner* aligner, string input_file,
              << ": tokenization produced an empty sequence" << endl;
         return -1;
       }
-
-      if (load_model == false)
-        aligner->entry2alignfst (seq1, seq2);
-      else
-        aligner->entry2alignfstnoinit (seq1, seq2, 1, line);
-      lines++;
+      double weight = tokens.size () == 3
+        ? parse_entry_weight (tokens[2]) : 1.0;
+      entries.push_back ({tokens[0], seq1, seq2, weight, line_number});
     } catch (const exception& e) {
       cerr << input_file << ":" << line_number << ": " << e.what ()
            << endl;
@@ -115,7 +141,32 @@ int load_input_file (M2MFstAligner* aligner, string input_file,
     return -1;
   }
   infile.close ();
-  return lines;
+
+  if (normalize_pronunciations) {
+    unordered_map<string, double> word_weights;
+    for (const InputEntry& entry : entries)
+      word_weights[entry.key] += entry.weight;
+    for (InputEntry& entry : entries) {
+      double total = word_weights[entry.key];
+      if (total > 0.0)
+        entry.weight /= total;
+    }
+  }
+
+  for (const InputEntry& entry : entries) {
+    try {
+      if (load_model == false)
+        aligner->entry2alignfst (entry.seq1, entry.seq2, entry.weight);
+      else
+        aligner->entry2alignfstnoinit (entry.seq1, entry.seq2, 1, entry.key,
+                                       entry.weight);
+    } catch (const exception& e) {
+      cerr << input_file << ":" << entry.line_number << ": " << e.what ()
+           << endl;
+      return -1;
+    }
+  }
+  return static_cast<int> (entries.size ());
 }
 
 void write_alignments (M2MFstAligner* aligner, string ofile_name,
@@ -138,7 +189,9 @@ void write_alignments (M2MFstAligner* aligner, string ofile_name,
     throw runtime_error ("--nbest must be at least 1");
 
   //Build us a lattice pruner
-  LatticePruner pruner (aligner->penalties, threshold, nbest, fb, penalize);
+  LatticePruner pruner (aligner->penalties, threshold, nbest, fb, penalize,
+                        aligner->penalty_delete, aligner->penalty_insert,
+                        aligner->penalty_substitute);
 
   ofstream ofile (ofile_name.c_str ());
   if (!ofile.is_open ())
@@ -223,7 +276,9 @@ void compileNBestFarArchive (M2MFstAligner* aligner,
   if (far_writer == nullptr)
     throw runtime_error ("Failed to create FAR archive: " + far_name);
   //Build us a lattice pruner
-  LatticePruner pruner (aligner->penalties, threshold, nbest, fb, penalize);
+  LatticePruner pruner (aligner->penalties, threshold, nbest, fb, penalize,
+                        aligner->penalty_delete, aligner->penalty_insert,
+                        aligner->penalty_substitute);
 
   for (unsigned int i = 0; i < fsts->size (); i++) {
     //Maybe the alignment params did not permit any
@@ -320,6 +375,12 @@ DEFINE_double (pthresh, 0.0, "Pruning threshold. Use a positive value to prune u
 DEFINE_int32 (path_beam, 10000, "Beam size (maximum path expansions per state) for N-best path extraction.");
 DEFINE_string (unknown_policy, "error", "Policy for unseen alignment units when loading a model: error or floor.");
 DEFINE_double (unknown_weight, 10.0, "Log-domain cost assigned to unseen alignment units when --unknown_policy=floor.");
+DEFINE_double (smooth, 0.0, "Additive smoothing pseudo-count for the alignment model. 0 disables smoothing.");
+DEFINE_bool (normalize_pronunciations, false, "Normalize entry weights by word so each word has total weight 1.");
+DEFINE_double (penalty_delete, 0.0, "Extra log-domain cost for deletion arcs during pruning (and EM when --penalize_em=true).");
+DEFINE_double (penalty_insert, 0.0, "Extra log-domain cost for insertion arcs during pruning (and EM when --penalize_em=true).");
+DEFINE_double (penalty_substitute, 0.0, "Extra log-domain cost for substitution arcs during pruning (and EM when --penalize_em=true).");
+DEFINE_int32 (grow_max, 10, "Maximum subsequence length when --grow=true (0 means unlimited).");
 
 int main( int argc, char* argv[] ){
   cerr << "GitRevision: " << GIT_REVISION << endl;
@@ -345,6 +406,19 @@ int main( int argc, char* argv[] ){
       throw runtime_error ("--unknown_policy must be 'error' or 'floor'");
     if (FST_FLAGS_unknown_weight < 0.0)
       throw runtime_error ("--unknown_weight must be non-negative");
+    if (FST_FLAGS_smooth < 0.0)
+      throw runtime_error ("--smooth must be non-negative");
+    if (FST_FLAGS_penalty_delete < 0.0 ||
+        FST_FLAGS_penalty_insert < 0.0 ||
+        FST_FLAGS_penalty_substitute < 0.0)
+      throw runtime_error ("penalty costs must be non-negative");
+    if (FST_FLAGS_grow_max < 0)
+      throw runtime_error ("--grow_max must be non-negative");
+    if (FST_FLAGS_grow &&
+        FST_FLAGS_grow_max > 0 &&
+        FST_FLAGS_grow_max < std::max (FST_FLAGS_seq1_max,
+                                       FST_FLAGS_seq2_max))
+      throw runtime_error ("--grow_max must be at least max(--seq1_max, --seq2_max)");
 
     bool unknown_floor = FST_FLAGS_unknown_policy == "floor";
     unique_ptr<M2MFstAligner> aligner;
@@ -363,9 +437,16 @@ int main( int argc, char* argv[] ){
           FST_FLAGS_restrict, FST_FLAGS_grow));
     }
 
+    aligner->smoothing = FST_FLAGS_smooth;
+    aligner->penalty_delete = FST_FLAGS_penalty_delete;
+    aligner->penalty_insert = FST_FLAGS_penalty_insert;
+    aligner->penalty_substitute = FST_FLAGS_penalty_substitute;
+    aligner->grow_max = static_cast<unsigned int> (FST_FLAGS_grow_max);
+
     int loaded = load_input_file (aligner.get (), FST_FLAGS_input,
                    FST_FLAGS_delim, FST_FLAGS_s1_char_delim,
-                   FST_FLAGS_s2_char_delim, FST_FLAGS_load_model);
+                   FST_FLAGS_s2_char_delim, FST_FLAGS_load_model,
+                   FST_FLAGS_normalize_pronunciations);
     if (loaded < 0)
       return 1;
     if (loaded == 0)

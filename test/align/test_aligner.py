@@ -98,7 +98,9 @@ def test_bom_crlf_and_blank_lines(tmp):
 def test_malformed_inputs(tmp):
     cases = {
         "one_column.dic": "casa\n",
-        "three_columns.dic": "casa\tk a z a\textra\n",
+        "four_columns.dic": "casa\tk a z a\t1.0\textra\n",
+        "bad_weight.dic": "casa\tk a z a\tnot-a-number\n",
+        "zero_weight.dic": "casa\tk a z a\t0\n",
         "empty_second.dic": "casa\t\n",
         "empty_first.dic": "\tk a z a\n",
     }
@@ -199,6 +201,70 @@ def test_model_roundtrip_and_unknown_policy(tmp):
     assert "Failed to read alignment model" in proc.stderr, proc.stderr
 
 
+def test_weights_and_normalization(tmp):
+    weighted = (
+        "casa\tk a z a\t2.0\n"
+        "casa\tk a z a\t1.0\n"
+        "caso\tk a z u\t1.0\n"
+    )
+    write_text(tmp / "weighted.dic", weighted)
+    run(
+        ["--input=weighted.dic", "--ofile=w.out", "--iter=3",
+         "--thresh=0"] + TINY_BASE_ARGS,
+        tmp,
+    )
+    run(
+        ["--input=weighted.dic", "--ofile=wn.out", "--iter=3",
+         "--thresh=0", "--normalize_pronunciations=true"] + TINY_BASE_ARGS,
+        tmp,
+    )
+    assert len((tmp / "w.out").read_text(encoding="utf-8").splitlines()) == 3
+    assert len((tmp / "wn.out").read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_smoothing_and_penalties(tmp):
+    write_text(tmp / "tiny.dic", TINY_DICT)
+    run(
+        ["--input=tiny.dic", "--ofile=smooth.out", "--iter=3",
+         "--smooth=0.5", "--penalty_delete=1.5", "--penalty_insert=2.0",
+         "--penalty_substitute=0.5", "--restrict=false"] + TINY_BASE_ARGS,
+        tmp,
+    )
+    lines = (tmp / "smooth.out").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3, lines
+
+    run(
+        ["--input=tiny.dic", "--ofile=empen.out", "--iter=2",
+         "--penalize_em=true", "--penalty_substitute=0.25", "--smooth=0.1"]
+        + TINY_BASE_ARGS,
+        tmp,
+    )
+    lines = (tmp / "empen.out").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3, lines
+
+
+def test_grow_independent_and_capped(tmp):
+    write_text(tmp / "grow.dic", "x\ta b\n")
+    proc = run(
+        ["--input=grow.dic", "--ofile=grow.out", "--iter=1",
+         "--grow=true", "--grow_max=3", "--seq1_max=1", "--seq2_max=1",
+         "--seq1_del=false", "--seq2_del=false"],
+        tmp,
+    )
+    assert "Grew alignment maxima" in proc.stderr, proc.stderr
+    out = (tmp / "grow.out").read_text(encoding="utf-8").splitlines()
+    assert len(out) == 1 and out[0].strip(), out
+
+    proc = run(
+        ["--input=grow.dic", "--ofile=cap.out", "--iter=1",
+         "--grow=true", "--grow_max=1", "--seq1_max=1", "--seq2_max=1",
+         "--seq1_del=false", "--seq2_del=false"],
+        tmp,
+    )
+    assert "grow_max=1 reached" in proc.stderr, proc.stderr
+    assert (tmp / "cap.out").read_text(encoding="utf-8") == ""
+
+
 def test_bad_flags(tmp):
     write_text(tmp / "tiny.dic", TINY_DICT)
     for flag in [
@@ -208,6 +274,11 @@ def test_bad_flags(tmp):
         "--path_beam=0",
         "--seq1_max=0",
         "--iter=0",
+        "--smooth=-1",
+        "--penalty_delete=-1",
+        "--penalty_insert=-1",
+        "--penalty_substitute=-1",
+        "--grow_max=-1",
     ]:
         proc = run(
             ["--input=tiny.dic", "--ofile=bad.out", flag] + TINY_BASE_ARGS,
@@ -227,6 +298,9 @@ def main():
         test_early_stopping,
         test_seq_max_three_and_nbest,
         test_model_roundtrip_and_unknown_policy,
+        test_weights_and_normalization,
+        test_smoothing_and_penalties,
+        test_grow_independent_and_capped,
         test_bad_flags,
     ]
     for test in tests:
