@@ -215,6 +215,51 @@ $ ./phoneticize.py -m ~/example/cmudict.o8.fst -w testing
   <eps>:<eps>:0.01
 ```
 
+### New flags ###
+You can now use the following additional flags with `phonetisaurus-align`:
+
+--smooth=<float>
+    Additive smoothing pseudo-count for the alignment model (0 disables smoothing).
+
+--penalty_delete=<float>
+    Extra log-domain cost for deletion arcs. Only affects training when --penalize_em=true.
+
+--penalty_insert=<float>
+    Extra log-domain cost for insertion arcs. Only affects training when --penalize_em=true.
+
+--penalty_substitute=<float>
+    Extra log-domain cost for substitution arcs. Only affects training when --penalize_em=true.
+
+--threads=<int>
+    Number of parallel threads for EM, lattice pruning and output generation.
+    Use 0 to auto-detect available cores (requires OpenMP compilation).
+
+--unknown_policy=<str>
+    Policy for unseen alignment units when loading a model: "error" or "floor".
+
+--unknown_weight=<float>
+    Log-domain cost assigned to unseen units when --unknown_policy=floor.
+
+--normalize_pronunciations
+    Normalize entry weights by word so each word has total weight 1.
+
+--grow_max=<int>
+    Maximum subsequence length when --grow=true (0 = unlimited).
+
+--path_beam=<int>
+    Beam size for N-best path extraction (default: 10000).
+
+--thresh=<float>
+    Log-likelihood convergence threshold. Set <= 0 to disable early stopping.
+
+### Example
+```
+$ phonetisaurus-align --input=dictionary.dic --ofile=corpus.out \
+    --seq1_del=false --seq2_del=false --threads=4
+```
+Output is reproducible for a fixed thread count, but may differ slightly
+between thread counts.
+
 Test the G2P servlet [requires compilation of bindings and module install]:
 ```
 $ nohup script/g2pserver.py -m ~/train/model.fst -l ~/cmudict.formatted.dict &

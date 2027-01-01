@@ -23,6 +23,14 @@ class G2PModelTrainer () :
         self.seq1_del = kwargs.get ("seq1_del", False)
         self.seq2_del = kwargs.get ("seq2_del", False)
         self.grow = kwargs.get ("grow", False)
+        self.smooth = kwargs.get ("smooth", 0.0)
+        self.penalty_delete = kwargs.get ("penalty_delete", 0.0)
+        self.penalty_insert = kwargs.get ("penalty_insert", 0.0)
+        self.penalty_substitute = kwargs.get ("penalty_substitute", 0.0)
+        self.threads = kwargs.get ("threads", 1)
+        self.unknown_policy = kwargs.get ("unknown_policy", "error")
+        self.unknown_weight = kwargs.get ("unknown_weight", 10.0)
+        self.normalize_pronunciations = kwargs.get ("normalize_pronunciations", False)
         self.verbose = kwargs.get ("verbose", False)
         self.logger = self.setupLogger ()
         self.makeJointNgramCommand = self._setLMCommand (
@@ -242,7 +250,17 @@ class G2PModelTrainer () :
             "--seq2_del={0}".format (str (self.seq2_del).lower ()),
             "--seq1_max={0}".format (str (self.seq1_max)),
             "--seq2_max={0}".format (str (self.seq2_max)),
-            "--grow={0}".format (str (self.grow).lower ())
+            "--grow={0}".format (str (self.grow).lower ()),
+            "--smooth={0}".format (str (self.smooth)),
+            "--penalty_delete={0}".format (str (self.penalty_delete)),
+            "--penalty_insert={0}".format (str (self.penalty_insert)),
+            "--penalty_substitute={0}".format (str (self.penalty_substitute)),
+            "--threads={0}".format (str (self.threads)),
+            "--unknown_policy={0}".format (self.unknown_policy),
+            "--unknown_weight={0}".format (str (self.unknown_weight)),
+            "--normalize_pronunciations={0}".format (
+                str (self.normalize_pronunciations).lower ()
+            )
         ]
 
         self.logger.debug (u" ".join (command))
@@ -396,6 +414,22 @@ if __name__ == "__main__" :
     parser.add_argument ("--grow", "-g", help="Allow alignment to grow maxes "
                          "for un-alignable entries.", default=False,
                          action="store_true")
+    parser.add_argument ("--smooth", type=float, default=0.0,
+                         help="Additive smoothing pseudo-count for the alignment model. 0 disables smoothing.")
+    parser.add_argument ("--penalty_delete", type=float, default=0.0,
+                         help="Extra log-domain cost for deletion arcs during pruning (and EM when --penalize_em=true).")
+    parser.add_argument ("--penalty_insert", type=float, default=0.0,
+                         help="Extra log-domain cost for insertion arcs during pruning (and EM when --penalize_em=true).")
+    parser.add_argument ("--penalty_substitute", type=float, default=0.0,
+                         help="Extra log-domain cost for substitution arcs during pruning (and EM when --penalize_em=true).")
+    parser.add_argument ("--threads", type=int, default=1,
+                         help="Number of parallel threads for EM, pruning and alignment output (OpenMP). 0 uses all available cores.")
+    parser.add_argument ("--unknown_policy", choices=["error", "floor"], default="error",
+                         help="Policy for unseen alignment units when loading a model: error or floor.")
+    parser.add_argument ("--unknown_weight", type=float, default=10.0,
+                         help="Log-domain cost assigned to unseen alignment units when --unknown_policy=floor.")
+    parser.add_argument ("--normalize_pronunciations", action="store_true",
+                         help="Normalize entry weights by word so each word has total weight 1.")
     parser.add_argument ("--lm", "-lm", help="LM toolkit to use.",
                          default="mitlm")
     parser.add_argument ("--verbose", "-v", help="Verbose mode.",

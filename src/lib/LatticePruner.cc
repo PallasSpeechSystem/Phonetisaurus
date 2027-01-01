@@ -64,7 +64,7 @@ LatticePruner::LatticePruner( TropicalWeight _beam, int _nbest, bool _fb ) {
   penalty_substitute = 0.0;
 }
 
-void LatticePruner::preprocess_fst( VectorFst<StdArc>* fst ){
+void LatticePruner::preprocess_fst( VectorFst<StdArc>* fst ) const {
   /*
     Apply penalization, forward-backward reweighting and beam pruning.
   */
@@ -79,7 +79,7 @@ void LatticePruner::preprocess_fst( VectorFst<StdArc>* fst ){
     Prune( fst, beam );
 }
 
-void LatticePruner::prune_fst( VectorFst<StdArc>* fst ){
+void LatticePruner::prune_fst( VectorFst<StdArc>* fst ) const {
   /*
     Apply several optional pruning heuristics to the lattice and extract
     the requested N-best paths.
@@ -90,7 +90,7 @@ void LatticePruner::prune_fst( VectorFst<StdArc>* fst ){
   return;
 }
 
-VectorFst<StdArc> LatticePruner::_nbest_prune( VectorFst<StdArc>* fst ){
+VectorFst<StdArc> LatticePruner::_nbest_prune( VectorFst<StdArc>* fst ) const {
   /* 
      This is just a destructive wrapper for the OpenFst ShortestPath 
      implementation.  I wish they'd implement desctructive versions of
@@ -103,7 +103,7 @@ VectorFst<StdArc> LatticePruner::_nbest_prune( VectorFst<StdArc>* fst ){
   return sfst;
 }
 
-void LatticePruner::_forward_backward( VectorFst<StdArc>* fst ){
+void LatticePruner::_forward_backward( VectorFst<StdArc>* fst ) const {
   /*
     OpenFst-based implementation of forward-backward lattice pruning based on,
        Sixtus and Ortmanns, "HIGH QUALITY WORD GRAPHS USING FORWARD-BACKWARD PRUNING", 1999
@@ -152,13 +152,13 @@ void LatticePruner::_forward_backward( VectorFst<StdArc>* fst ){
   return;
 }
 
-void LatticePruner::_penalize_arcs( VectorFst<StdArc>* fst ){
+void LatticePruner::_penalize_arcs( VectorFst<StdArc>* fst ) const {
 
   for( StateIterator<VectorFst<StdArc> > siter(*fst); !siter.Done(); siter.Next() ){
     StdArc::StateId q = siter.Value();
     for( MutableArcIterator<VectorFst<StdArc> > aiter(fst,q); !aiter.Done(); aiter.Next() ){
       StdArc     arc = aiter.Value();
-      LabelData::iterator pit = penalties.find(arc.ilabel);
+      LabelData::const_iterator pit = penalties.find(arc.ilabel);
       if( pit == penalties.end() )
         continue;
       const LabelDatum& ld = pit->second;

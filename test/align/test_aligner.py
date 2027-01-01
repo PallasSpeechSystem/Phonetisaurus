@@ -265,6 +265,29 @@ def test_grow_independent_and_capped(tmp):
     assert (tmp / "cap.out").read_text(encoding="utf-8") == ""
 
 
+def test_threads(tmp):
+    write_text(tmp / "tiny.dic", TINY_DICT)
+    args = [
+        "--input=tiny.dic", "--iter=3", "--thresh=0",
+    ] + TINY_BASE_ARGS
+    run(args + ["--ofile=t1.out", "--threads=1"], tmp)
+    run(args + ["--ofile=t2.out", "--threads=2"], tmp)
+    assert (tmp / "t1.out").read_text(encoding="utf-8") == (
+        tmp / "t2.out"
+    ).read_text(encoding="utf-8")
+
+    run(args + ["--ofile=t2.far", "--threads=2", "--lattice=true"], tmp)
+    assert (tmp / "t2.far").stat().st_size > 0
+
+    proc = run(
+        ["--input=tiny.dic", "--ofile=bad.out", "--threads=-1"]
+        + TINY_BASE_ARGS,
+        tmp,
+        expected=1,
+    )
+    assert "--threads" in proc.stderr, proc.stderr
+
+
 def test_bad_flags(tmp):
     write_text(tmp / "tiny.dic", TINY_DICT)
     for flag in [
@@ -301,6 +324,7 @@ def main():
         test_weights_and_normalization,
         test_smoothing_and_penalties,
         test_grow_independent_and_capped,
+        test_threads,
         test_bad_flags,
     ]
     for test in tests:

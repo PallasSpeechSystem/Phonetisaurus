@@ -35,10 +35,34 @@ using namespace std;
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace {
 constexpr double kDeletionInitWeight = 99.0;
 constexpr double kForbiddenPenalty = 99.0;
+
+vector<vector<string>> join_subsequences (const vector<string>& seq,
+                                          unsigned int max_len,
+                                          const string& sep) {
+  vector<vector<string>> joined (seq.size ());
+  for (size_t i = 0; i < seq.size (); i++) {
+    const size_t limit = std::min<size_t> (
+      max_len, seq.size () - i
+    );
+    joined[i].reserve (limit);
+    string acc;
+    for (size_t k = 1; k <= limit; k++) {
+      if (k > 1)
+        acc += sep;
+      acc += seq[i + k - 1];
+      joined[i].push_back (acc);
+    }
+  }
+  return joined;
+}
 }
 
 
@@ -47,7 +71,7 @@ M2MFstAligner::M2MFstAligner ()
     penalize (false), penalize_em (false), restrict (false), grow (false),
     unknown_floor (false), unknown_weight (10.0), smoothing (0.0),
     penalty_delete (0.0), penalty_insert (0.0), penalty_substitute (0.0),
-    grow_max (0), isyms (nullptr),
+    grow_max (0), num_threads (1), isyms (nullptr),
     log_likelihood_ (0.0), prev_log_likelihood_ (0.0),
     has_prev_log_likelihood_ (false), expectation_ran_ (false) {
   //Default constructor
@@ -69,7 +93,7 @@ M2MFstAligner::M2MFstAligner (bool seq1_del, bool seq2_del,
     penalize_em (penalize_em), restrict (restrict), grow (grow),
     unknown_floor (false), unknown_weight (10.0), smoothing (0.0),
     penalty_delete (0.0), penalty_insert (0.0), penalty_substitute (0.0),
-    grow_max (0), isyms (nullptr), log_likelihood_ (0.0),
+    grow_max (0), num_threads (1), isyms (nullptr), log_likelihood_ (0.0),
     prev_log_likelihood_ (0.0), has_prev_log_likelihood_ (false),
     expectation_ran_ (false) {
 
@@ -108,7 +132,7 @@ M2MFstAligner::M2MFstAligner (string model_file, bool penalize,
     grow (false), unknown_floor (unknown_floor),
     unknown_weight (unknown_weight), smoothing (0.0),
     penalty_delete (0.0), penalty_insert (0.0), penalty_substitute (0.0),
-    grow_max (0), isyms (nullptr), log_likelihood_ (0.0),
+    grow_max (0), num_threads (1), isyms (nullptr), log_likelihood_ (0.0),
     prev_log_likelihood_ (0.0), has_prev_log_likelihood_ (false),
     expectation_ran_ (false) {
   /*
@@ -189,50 +213,96 @@ void M2MFstAligner::expectation () {
     Here we compute the arc posteriors.  This routine is almost
     fun to implement in the FST paradigm.
   */
-  //omp_set_num_threads (4);
-  //#pragma omp parallel for
   log_likelihood_ = 0.0;
-  for (unsigned int i = 0; i < fsas.size (); i++) {
+  const unsigned int nfsts = fsas.size ();
+  if (nfsts == 0) {
+    expectation_ran_ = true;
+    return;
+  }
+  vector<double> entry_ll (nfsts, 0.0);
+
+  auto process_entry = [&] (unsigned int i, vector<LogWeight>& alpha,
+                            vector<LogWeight>& beta, auto& counts,
+                            LogWeight& count_total) {
     const double weight =
       i < entry_weights.size () ? entry_weights [i] : 1.0;
     const LogWeight weight_scale (
       static_cast<float> (-std::log (weight)));
-    //Compute Forward and Backward probabilities
-    vector<LogWeight> alpha, beta;
-    ShortestDistance (fsas.at (i), &alpha);
-    ShortestDistance (fsas.at (i), &beta, true);
+    const VectorFst<LogArc>& fst = fsas.at (i);
+    alpha.clear ();
+    beta.clear ();
+    ShortestDistance (fst, &alpha);
+    ShortestDistance (fst, &beta, true);
     if (!beta.empty () && std::isfinite (beta[0].Value ()))
-      log_likelihood_ += -static_cast<double> (beta[0].Value ()) * weight;
+      entry_ll[i] = -static_cast<double> (beta[0].Value ()) * weight;
 
-    //Compute the normalized Gamma probabilities and
-    // update our running tally
-    for (StateIterator<VectorFst<LogArc> > siter (fsas.at (i));
-     !siter.Done (); siter.Next ()) {
+    for (StateIterator<VectorFst<LogArc> > siter (fst);
+         !siter.Done (); siter.Next ()) {
       const LogArc::StateId q = siter.Value ();
-      for (ArcIterator<VectorFst<LogArc> > aiter (fsas.at (i), q);
+      for (ArcIterator<VectorFst<LogArc> > aiter (fst, q);
            !aiter.Done (); aiter.Next ()) {
         const LogArc& arc = aiter.Value ();
         const LogWeight gamma = Times (Divide (
                                    Times (Times (alpha [q], arc.weight),
                                    beta [arc.nextstate]), beta [0]
                                  ), weight_scale);
-        // Check for any BadValue results, otherwise add to the tally.
-        // We call this 'prev_alignment_model' which may seem misleading, but
-        // this conventions leads to 'alignment_model' being the final version.
         if (gamma.Value () == gamma.Value ()) {
-          prev_alignment_model [arc.ilabel]
-            = Plus (prev_alignment_model [arc.ilabel], gamma);
-          total = Plus (total, gamma);
+          auto it = counts.find (arc.ilabel);
+          if (it == counts.end ())
+            counts.emplace (arc.ilabel, gamma);
+          else
+            it->second = Plus (it->second, gamma);
+          count_total = Plus (count_total, gamma);
         }
       }
     }
+  };
 
-    alpha.clear ();
-    beta.clear ();
+  int nthreads = num_threads < 1 ? 1 : num_threads;
+  if (static_cast<unsigned int> (nthreads) > nfsts)
+    nthreads = static_cast<int> (nfsts);
+
+#ifdef _OPENMP
+  if (nthreads > 1) {
+    vector<unordered_map<LogArc::Label, LogWeight>> local_counts (nthreads);
+    vector<LogWeight> local_totals (nthreads, LogWeight::Zero ());
+    #pragma omp parallel num_threads(nthreads)
+    {
+      const int tid = omp_get_thread_num ();
+      auto& counts = local_counts[tid];
+      counts.reserve (1024);
+      LogWeight& count_total = local_totals[tid];
+      vector<LogWeight> alpha, beta;
+      #pragma omp for schedule(static)
+      for (int i = 0; i < static_cast<int> (nfsts); i++)
+        process_entry (static_cast<unsigned int> (i), alpha, beta,
+                       counts, count_total);
+    }
+    for (int t = 0; t < nthreads; t++) {
+      for (const auto& kv : local_counts[t]) {
+        auto it = prev_alignment_model.find (kv.first);
+        if (it == prev_alignment_model.end ())
+          prev_alignment_model.emplace (kv.first, kv.second);
+        else if (it->second == LogWeight::Zero ())
+          it->second = kv.second;
+        else
+          it->second = Plus (it->second, kv.second);
+      }
+      total = Plus (total, local_totals[t]);
+    }
+  } else
+#endif
+  {
+    vector<LogWeight> alpha, beta;
+    for (unsigned int i = 0; i < nfsts; i++) {
+      process_entry (i, alpha, beta, prev_alignment_model, total);
+    }
   }
+
+  for (unsigned int i = 0; i < nfsts; i++)
+    log_likelihood_ += entry_ll[i];
   expectation_ran_ = true;
 }
-
 
 float M2MFstAligner::maximization (bool lastiter) {
   // Maximization. Standard approach is simple count normalization.
@@ -289,7 +359,18 @@ float M2MFstAligner::maximization (bool lastiter) {
     }
   }
 
-  for (unsigned int i = 0; i < fsas.size(); i++) {
+  vector<LogWeight> dense_model (isyms->NumSymbols (), LogWeight::Zero ());
+  for (map<LogArc::Label, LogWeight>::const_iterator it =
+         alignment_model.begin (); it != alignment_model.end (); it++) {
+    if (it->first >= 0 &&
+        static_cast<size_t> (it->first) < dense_model.size ())
+      dense_model[it->first] = it->second;
+  }
+  const int nthreads = num_threads < 1 ? 1 : num_threads;
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(static) num_threads(nthreads) if(nthreads > 1)
+#endif
+  for (int i = 0; i < static_cast<int> (fsas.size ()); i++) {
     for (StateIterator<VectorFst<LogArc> > siter (fsas [i]);
      !siter.Done (); siter.Next ()) {
       LogArc::StateId q = siter.Value ();
@@ -297,9 +378,11 @@ float M2MFstAligner::maximization (bool lastiter) {
        !aiter.Done (); aiter.Next ()) {
         LogArc arc = aiter.Value ();
 
-        arc.weight = alignment_model [arc.ilabel];
+        arc.weight = (arc.ilabel >= 0 &&
+                      static_cast<size_t> (arc.ilabel) < dense_model.size ())
+          ? dense_model[arc.ilabel] : LogWeight::Zero ();
         if (penalize_em == true) {
-          LabelData::iterator pit = penalties.find (arc.ilabel);
+          LabelData::const_iterator pit = penalties.find (arc.ilabel);
           if (pit != penalties.end ()) {
             const LabelDatum& ld = pit->second;
             double w;
@@ -345,6 +428,11 @@ void M2MFstAligner::Sequences2FST (VectorFst<LogArc>* fst, int s1m, int s2m,
     useful for languages like Japanese where there is a distinct imbalance in
     the seq1->seq2 length correspondences.
   */
+  const vector<vector<string>> joined1 =
+    join_subsequences (*seq1, s1m, seq1_sep);
+  const vector<vector<string>> joined2 =
+    join_subsequences (*seq2, s2m, seq2_sep);
+  fst->ReserveStates ((seq1->size () + 1) * (seq2->size () + 1));
   int istate=0; int ostate=0;
   for (unsigned int i = 0; i <= seq1->size (); i++) {
     for (unsigned int j = 0; j <= seq2->size (); j++) {
@@ -355,9 +443,8 @@ void M2MFstAligner::Sequences2FST (VectorFst<LogArc>* fst, int s1m, int s2m,
       if (seq1_del == true)
         for (unsigned int l = 1; l <= s2m; l++) {
           if (j + l <= seq2->size ()) {
-            vector<string> subseq2 (seq2->begin () + j, seq2->begin () + j + l);
             int is = isyms->AddSymbol (
-                       skip + s1s2_sep + vec2str (subseq2, seq2_sep)
+                       skip + s1s2_sep + joined2[j][l - 1]
                      );
             _compute_penalties (is, 1, l, true, false);
             ostate = i * (seq2->size () + 1) + (j + l);
@@ -370,9 +457,8 @@ void M2MFstAligner::Sequences2FST (VectorFst<LogArc>* fst, int s1m, int s2m,
       if (seq2_del == true)
         for (unsigned int k = 1; k <= s1m; k++) {
           if (i + k <= seq1->size ()) {
-            vector<string> subseq1 (seq1->begin () + i, seq1->begin () + i + k);
             int is = isyms->AddSymbol (
-                       vec2str (subseq1, seq1_sep) + s1s2_sep + skip
+                       joined1[i][k - 1] + s1s2_sep + skip
                      );
             _compute_penalties (is, k, 1, false, true);
             ostate = (i + k) * (seq2->size () + 1) + j;
@@ -385,15 +471,13 @@ void M2MFstAligner::Sequences2FST (VectorFst<LogArc>* fst, int s1m, int s2m,
       for (unsigned int k = 1; k <= s1m; k++) {
         for (unsigned int l = 1; l <= s2m; l++) {
           if (i + k <= seq1->size () && j + l <= seq2->size ()) {
-            vector<string> subseq1 (seq1->begin () + i, seq1->begin () + i + k);
-            string s1 = vec2str (subseq1, seq1_sep);
-            vector<string> subseq2 (seq2->begin () + j, seq2->begin () + j + l);
-            string s2 = vec2str (subseq2, seq2_sep);
             //This says only 1-M and N-1 allowed, no M-N links!
             if (restrict == true && l > 1 && k > 1)
               continue;
 
-            int is = isyms->AddSymbol (s1 + s1s2_sep + s2);
+            int is = isyms->AddSymbol (
+                       joined1[i][k - 1] + s1s2_sep + joined2[j][l - 1]
+                     );
             _compute_penalties (is, k, l, false, false);
             ostate = (i + k) * (seq2->size () + 1) + (j + l);
             LogArc arc (is, is, LogWeight::One ().Value () * (k + l), ostate);
@@ -515,6 +599,11 @@ void M2MFstAligner::Sequences2FSTNoInit (VectorFst<LogArc>* fst,
     return label;
   };
 
+  const vector<vector<string>> joined1 =
+    join_subsequences (*seq1, seq1_max, seq1_sep);
+  const vector<vector<string>> joined2 =
+    join_subsequences (*seq2, seq2_max, seq2_sep);
+  fst->ReserveStates ((seq1->size () + 1) * (seq2->size () + 1));
   int istate=0; int ostate=0;
   for (unsigned int i = 0; i <= seq1->size (); i++) {
     for (unsigned int j = 0; j <= seq2->size (); j++) {
@@ -525,8 +614,7 @@ void M2MFstAligner::Sequences2FSTNoInit (VectorFst<LogArc>* fst,
       if (seq1_del == true)
         for (unsigned int l = 1; l <= seq2_max; l++) {
           if (j+l <= seq2->size ()) {
-            vector<string> subseq2 (seq2->begin () + j, seq2->begin () + j + l);
-            string unit = skip + s1s2_sep + vec2str (subseq2, seq2_sep);
+            string unit = skip + s1s2_sep + joined2[j][l - 1];
             LogArc::Label is = resolve_unit (unit, 1, l, true, false);
             ostate = i * (seq2->size () + 1) + (j + l);
             LogArc arc (is, is, alignment_model [is], ostate);
@@ -538,8 +626,7 @@ void M2MFstAligner::Sequences2FSTNoInit (VectorFst<LogArc>* fst,
       if (seq2_del == true)
         for (unsigned int k = 1; k <= seq1_max; k++) {
           if (i + k <= seq1->size ()) {
-            vector<string> subseq1 (seq1->begin () + i, seq1->begin () + i + k);
-            string unit = vec2str (subseq1, seq1_sep) + s1s2_sep + skip;
+            string unit = joined1[i][k - 1] + s1s2_sep + skip;
             LogArc::Label is = resolve_unit (unit, k, 1, false, true);
             ostate = (i + k) * (seq2->size () + 1) + j;
             LogArc arc (is, is, alignment_model [is], ostate);
@@ -551,13 +638,9 @@ void M2MFstAligner::Sequences2FSTNoInit (VectorFst<LogArc>* fst,
       for (unsigned int k = 1; k <= seq1_max; k++) {
         for (unsigned int l = 1; l <= seq2_max; l++) {
           if (i + k <= seq1->size () && j + l <= seq2->size ()) {
-            vector<string> subseq1 (seq1->begin () + i, seq1->begin () + i + k);
-            string s1 = vec2str (subseq1, seq1_sep);
-            vector<string> subseq2 (seq2->begin () + j, seq2->begin () + j + l);
-            string s2 = vec2str (subseq2, seq2_sep);
             if (restrict == true && l > 1 && k > 1)
               continue;
-            string unit = s1 + s1s2_sep + s2;
+            string unit = joined1[i][k - 1] + s1s2_sep + joined2[j][l - 1];
             LogArc::Label is = resolve_unit (unit, k, l, false, false);
             ostate = (i + k) * (seq2->size () + 1) + (j + l);
             LogArc arc (is, is, alignment_model [is], ostate);

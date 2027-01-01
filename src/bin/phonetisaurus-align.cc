@@ -40,6 +40,9 @@ using namespace std;
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 using namespace fst;
 
 
@@ -153,6 +156,9 @@ int load_input_file (M2MFstAligner* aligner, string input_file,
     }
   }
 
+  aligner->fsas.reserve (aligner->fsas.size () + entries.size ());
+  aligner->entry_weights.reserve (
+    aligner->entry_weights.size () + entries.size ());
   for (const InputEntry& entry : entries) {
     try {
       if (load_model == false)
@@ -197,7 +203,15 @@ void write_alignments (M2MFstAligner* aligner, string ofile_name,
   if (!ofile.is_open ())
     throw runtime_error ("Failed to open output file: " + ofile_name);
 
-  for (unsigned int i = 0; i < aligner->fsas.size (); i++) {
+  const size_t nfsts = aligner->fsas.size ();
+  vector<string> results (nfsts);
+  vector<string> errors (nfsts);
+  int nthreads = aligner->num_threads < 1 ? 1 : aligner->num_threads;
+#ifdef _OPENMP
+  #pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads) if(nthreads > 1)
+#endif
+  for (int ii = 0; ii < static_cast<int> (nfsts); ii++) {
+    const unsigned int i = static_cast<unsigned int> (ii);
     //Map to Tropical semiring
     VectorFst<StdArc> tfst;
     ArcMap (aligner->fsas.at (i), &tfst, LogToStdMapper ());
@@ -230,21 +244,30 @@ void write_alignments (M2MFstAligner* aligner, string ofile_name,
           state_threshold);
       ShortestPathSpecialized (tfst, &ofst, &distance,
                    &path_filter, path_beam, opts);
-      for (size_t p = 0; p < path_filter.ordered_paths.size (); p++) {
+      for (size_t p = 0; p < path_filter.ordered_paths.size () &&
+                         errors[ii].empty (); p++) {
         const vector<int>& path = path_filter.ordered_paths[p];
         for (size_t j = 0; j < path.size (); j++) {
           string token = aligner->isyms->Find (path [j]);
-          if (token == "")
-            throw runtime_error ("Failed to map output label to symbol");
-          ofile << token;
+          if (token == "") {
+            errors[ii] = "Failed to map output label to symbol";
+            break;
+          }
+          results[ii] += token;
           if (j < path.size () - 1)
-            ofile << " ";
+            results[ii] += ' ';
         }
-        ofile << "\n";
+        if (errors[ii].empty ())
+          results[ii] += '\n';
       }
     }
   }
 
+  for (size_t i = 0; i < nfsts; i++) {
+    if (!errors[i].empty ())
+      throw runtime_error (errors[i]);
+    ofile << results[i];
+  }
   if (!ofile.good ())
     throw runtime_error ("Error writing output file: " + ofile_name);
   ofile.close ();
@@ -271,8 +294,8 @@ void compileNBestFarArchive (M2MFstAligner* aligner,
   int32_t  generate_keys = 7; //Suitable for up to several million lattices
   bool   set_syms = false; //Have we set the isyms successfully yet??
   //Build us a FarWriter to compile the archive
-  FarWriter<StdArc> *far_writer = \
-    FarWriter<StdArc>::Create (far_name);
+  unique_ptr<FarWriter<StdArc>> far_writer (
+    FarWriter<StdArc>::Create (far_name));
   if (far_writer == nullptr)
     throw runtime_error ("Failed to create FAR archive: " + far_name);
   //Build us a lattice pruner
@@ -280,69 +303,83 @@ void compileNBestFarArchive (M2MFstAligner* aligner,
                         aligner->penalty_delete, aligner->penalty_insert,
                         aligner->penalty_substitute);
 
-  for (unsigned int i = 0; i < fsts->size (); i++) {
+  auto build_fst = [&] (size_t i) -> unique_ptr<VectorFst<StdArc>> {
     //Maybe the alignment params did not permit any
     // valid alignment.  If so, do not bother with additional
     // post-processing, don't add to the archive, do not pass go!
-    if (fsts->at (i).NumStates () == 0) continue;
-    //There has got to be a more efficient way to do this!
-    VectorFst<StdArc>* tfst = new VectorFst<StdArc> ();
-    VectorFst<LogArc>* lfst = new VectorFst<LogArc> ();
-    VectorFst<LogArc>* pfst = new VectorFst<LogArc> ();
-    VectorFst<StdArc>* ffst = new VectorFst<StdArc> ();
+    if (fsts->at (i).NumStates () == 0)
+      return nullptr;
 
     //Map to the Tropical semiring
-    ArcMap (fsts->at(i), tfst, LogToStdMapper ());
-    pruner.prune_fst (tfst);
+    VectorFst<StdArc> tfst;
+    ArcMap (fsts->at (i), &tfst, LogToStdMapper ());
+    pruner.prune_fst (&tfst);
 
     //Map back to the Log semiring
-    ArcMap (*tfst, lfst, StdToLogMapper ());
+    VectorFst<LogArc> lfst;
+    ArcMap (tfst, &lfst, StdToLogMapper ());
 
     //Perform posterior normalization of the N-best lattice by pushing weights
     //  in the log semiring and then removing the final weight.
     //When N=1, this will also have the effect of removing all weights.
     //  The .far result here will be identical to the non-lattice 'write_alignments()'.
-    Push<LogArc, REWEIGHT_TO_FINAL> (*lfst, pfst, kPushWeights);
-    for (StateIterator<VectorFst<LogArc> > siter (*pfst);
+    VectorFst<LogArc> pfst;
+    Push<LogArc, REWEIGHT_TO_FINAL> (lfst, &pfst, kPushWeights);
+    for (StateIterator<VectorFst<LogArc> > siter (pfst);
      !siter.Done (); siter.Next ()) {
-      size_t v = siter.Value();
-      if (pfst->Final(v) != LogArc::Weight::Zero ()) {
-        pfst->SetFinal (v,LogArc::Weight::One ());
+      size_t v = siter.Value ();
+      if (pfst.Final (v) != LogArc::Weight::Zero ()) {
+        pfst.SetFinal (v, LogArc::Weight::One ());
       }
     }
 
     //Maybe we pruned everything.  If so, don't add this to the archive
     // as the empty fst will cause ngramcount to fail.
-    if (pfst->NumStates () == 0) continue;
+    if (pfst.NumStates () == 0)
+      return nullptr;
 
     //Finally map back to the Tropical semiring for the last time
-    ArcMap (*pfst, ffst, LogToStdMapper ());
+    unique_ptr<VectorFst<StdArc>> ffst (new VectorFst<StdArc> ());
+    ArcMap (pfst, ffst.get (), LogToStdMapper ());
+    return ffst;
+  };
 
+  auto write_fst = [&] (size_t i, unique_ptr<VectorFst<StdArc>> ffst) {
+    if (!ffst)
+      return;
     if (set_syms == false) {
       ffst->SetInputSymbols (aligner->isyms);
       ffst->SetOutputSymbols (aligner->isyms);
       set_syms = true;
     }
-
     snprintf (keybuf, sizeof (keybuf), "%0*d", generate_keys,
               static_cast<int> (i + 1));
     key = keybuf;
-
-    //Write the final result to the FARchive
     far_writer->Add (key_prefix + key + key_suffix, *ffst);
+  };
 
-    //Cleanup the temporary FSTs
-    delete lfst;
-    delete tfst;
-    delete pfst;
-    delete ffst;
+  const size_t total = fsts->size ();
+  const int nthreads = aligner->num_threads < 1 ? 1 : aligner->num_threads;
+  if (nthreads <= 1) {
+    for (size_t i = 0; i < total; i++)
+      write_fst (i, build_fst (i));
+  } else {
+    const size_t chunk_size = 256;
+    for (size_t begin = 0; begin < total; begin += chunk_size) {
+      const size_t end = std::min (total, begin + chunk_size);
+      const size_t count = end - begin;
+      vector<unique_ptr<VectorFst<StdArc>>> outputs (count);
+      #ifdef _OPENMP
+      #pragma omp parallel for schedule(dynamic, 4) num_threads(nthreads)
+      #endif
+      for (int j = 0; j < static_cast<int> (count); j++)
+        outputs[j] = build_fst (begin + static_cast<size_t> (j));
+      for (size_t j = 0; j < count; j++)
+        write_fst (begin + j, std::move (outputs[j]));
+    }
   }
-  //Cleanup the archive writer
-  delete far_writer;
-
   return;
 }
-
 
 DEFINE_bool (seq1_del, true, "Allow deletions in sequence one." );
 DEFINE_bool (seq2_del, true, "Allow deletions in sequence two." );
@@ -381,6 +418,7 @@ DEFINE_double (penalty_delete, 0.0, "Extra log-domain cost for deletion arcs dur
 DEFINE_double (penalty_insert, 0.0, "Extra log-domain cost for insertion arcs during pruning (and EM when --penalize_em=true).");
 DEFINE_double (penalty_substitute, 0.0, "Extra log-domain cost for substitution arcs during pruning (and EM when --penalize_em=true).");
 DEFINE_int32 (grow_max, 10, "Maximum subsequence length when --grow=true (0 means unlimited).");
+DEFINE_int32 (threads, 1, "Number of parallel threads for EM, pruning and alignment output (OpenMP). 0 uses all available cores.");
 
 int main( int argc, char* argv[] ){
   cerr << "GitRevision: " << GIT_REVISION << endl;
@@ -414,6 +452,16 @@ int main( int argc, char* argv[] ){
       throw runtime_error ("penalty costs must be non-negative");
     if (FST_FLAGS_grow_max < 0)
       throw runtime_error ("--grow_max must be non-negative");
+    if (FST_FLAGS_threads < 0)
+      throw runtime_error ("--threads must be non-negative");
+#ifdef _OPENMP
+    if (FST_FLAGS_threads == 0)
+      FST_FLAGS_threads = omp_get_num_procs ();
+#else
+    if (FST_FLAGS_threads != 1)
+      cerr << "Warning: OpenMP not enabled; forcing --threads=1." << endl;
+    FST_FLAGS_threads = 1;
+#endif
     if (FST_FLAGS_grow &&
         FST_FLAGS_grow_max > 0 &&
         FST_FLAGS_grow_max < std::max (FST_FLAGS_seq1_max,
@@ -442,6 +490,7 @@ int main( int argc, char* argv[] ){
     aligner->penalty_insert = FST_FLAGS_penalty_insert;
     aligner->penalty_substitute = FST_FLAGS_penalty_substitute;
     aligner->grow_max = static_cast<unsigned int> (FST_FLAGS_grow_max);
+    aligner->num_threads = FST_FLAGS_threads;
 
     int loaded = load_input_file (aligner.get (), FST_FLAGS_input,
                    FST_FLAGS_delim, FST_FLAGS_s1_char_delim,

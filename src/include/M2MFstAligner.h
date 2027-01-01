@@ -83,6 +83,7 @@ class M2MFstAligner {
   double penalty_insert;
   double penalty_substitute;
   unsigned int grow_max;
+  int num_threads;
 
   // vector<LogWeight> alpha, beta;
   // This will be used during decoding to clean the paths

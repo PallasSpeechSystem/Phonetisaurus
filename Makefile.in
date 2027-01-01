@@ -97,6 +97,8 @@ bin_PROGRAMS = phonetisaurus-align$(EXEEXT) \
 @OPENMP_TRUE@@WANT_OPENMP_TRUE@am__append_2 = $(OPENMP_LDFLAGS)
 @OPENMP_TRUE@@WANT_OPENMP_TRUE@am__append_3 = $(OPENMP_CXXFLAGS)
 @OPENMP_TRUE@@WANT_OPENMP_TRUE@am__append_4 = $(OPENMP_LDFLAGS)
+@OPENMP_TRUE@@WANT_OPENMP_TRUE@am__append_5 = $(OPENMP_CXXFLAGS)
+@OPENMP_TRUE@@WANT_OPENMP_TRUE@am__append_6 = $(OPENMP_LDFLAGS)
 subdir = .
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/.autoconf/m4/libtool.m4 \
@@ -536,8 +538,8 @@ dist_bin_SCRIPTS = \
 
 AM_CPPFLAGS = -I$(top_srcdir)/src/3rdparty/utfcpp -I$(top_srcdir)/src -DGIT_REVISION=\"$(GIT_REVISION)\" -std=c++17 -Wall -Wno-sign-compare -Wno-unused-local-typedefs
 phonetisaurus_align_SOURCES = src/bin/phonetisaurus-align.cc src/include/PhonetisaurusRex.h src/lib/util.cc src/include/util.h src/lib/LatticePruner.cc src/include/LatticePruner.h src/lib/M2MFstAligner.cc src/include/M2MFstAligner.h
-phonetisaurus_align_CXXFLAGS = $(OPENFST_CXXFLAGS) $(UTFCPP_CXXFLAGS)
-phonetisaurus_align_LDADD = $(OPENFST_LDFLAGS)
+phonetisaurus_align_CXXFLAGS = $(OPENFST_CXXFLAGS) $(UTFCPP_CXXFLAGS) $(am__append_5)
+phonetisaurus_align_LDADD = $(OPENFST_LDFLAGS) $(am__append_6)
 phonetisaurus_arpa2wfst_SOURCES = src/bin/phonetisaurus-arpa2wfst.cc src/include/ARPA2WFST.h src/lib/util.cc src/include/util.h
 phonetisaurus_arpa2wfst_CXXFLAGS = $(OPENFST_CXXFLAGS) $(UTFCPP_CXXFLAGS)
 phonetisaurus_arpa2wfst_LDADD = $(OPENFST_LDFLAGS)

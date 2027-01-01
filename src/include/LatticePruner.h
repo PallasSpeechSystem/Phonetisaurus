@@ -67,15 +67,15 @@ class LatticePruner {
   // Otherwise just use an arbitrary lattice/WFST so no penalizing
   LatticePruner (TropicalWeight _beam, int _nbest, bool _fb);
 
-  void prune_fst (VectorFst<StdArc>* fst);
+  void prune_fst (VectorFst<StdArc>* fst) const;
   // Apply penalization, forward-backward reweighting and beam pruning,
   // without extracting the N-best paths.
-  void preprocess_fst (VectorFst<StdArc>* fst);
+  void preprocess_fst (VectorFst<StdArc>* fst) const;
 
  private:
-  VectorFst<StdArc> _nbest_prune (VectorFst<StdArc>* fst);
-  void _penalize_arcs (VectorFst<StdArc>* fst);
-  void _forward_backward (VectorFst<StdArc>* fst);
+  VectorFst<StdArc> _nbest_prune (VectorFst<StdArc>* fst) const;
+  void _penalize_arcs (VectorFst<StdArc>* fst) const;
+  void _forward_backward (VectorFst<StdArc>* fst) const;
 };
 }  // namespace fst
 #endif  // SRC_INCLUDE_LATTICEPRUNER_H_
