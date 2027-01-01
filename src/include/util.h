@@ -44,6 +44,22 @@ using namespace std;
 typedef struct LabelDatum {int max, tot, lhs, rhs; bool lhsE, rhsE;} LabelDatum;
 typedef unordered_map<LogArc::Label, LabelDatum> LabelData;
 
+inline double ApplyAlignmentPenalty(double weight, const LabelDatum& ld,
+                                    bool length_scale,
+                                    double penalty_delete,
+                                    double penalty_insert,
+                                    double penalty_substitute) {
+  if (length_scale && ld.max > 0)
+    weight *= ld.max;
+  if (ld.lhsE)
+    weight += penalty_delete;
+  else if (ld.rhsE)
+    weight += penalty_insert;
+  else
+    weight += penalty_substitute;
+  return weight;
+}
+
 string vec2str (vector<string> vec, string sep);
 
 string itoas (int i);

@@ -31,18 +31,26 @@
  */
 using namespace std;
 #include "include/LatticePruner.h"
+#include <cmath>
+
+namespace {
+constexpr double kForbiddenPenalty = 999.0;
+}
 
 
 LatticePruner::LatticePruner( ){
   //Default constructor
 }
 
-LatticePruner::LatticePruner( LabelData _penalties, TropicalWeight _beam, int _nbest, bool _fb, bool _penalize ) {
+LatticePruner::LatticePruner( LabelData _penalties, TropicalWeight _beam, int _nbest, bool _fb, bool _penalize, double _penalty_delete, double _penalty_insert, double _penalty_substitute ) {
   penalties = _penalties;
   penalize  = _penalize;
   beam      = _beam;
   nbest     = _nbest;
   fb        = _fb;
+  penalty_delete = _penalty_delete;
+  penalty_insert = _penalty_insert;
+  penalty_substitute = _penalty_substitute;
 }
 
 LatticePruner::LatticePruner( TropicalWeight _beam, int _nbest, bool _fb ) {
@@ -51,38 +59,38 @@ LatticePruner::LatticePruner( TropicalWeight _beam, int _nbest, bool _fb ) {
   nbest    = _nbest;
   fb       = _fb;
   penalize = false;
+  penalty_delete = 0.0;
+  penalty_insert = 0.0;
+  penalty_substitute = 0.0;
 }
 
-void LatticePruner::prune_fst( VectorFst<StdArc>* fst ){
+void LatticePruner::preprocess_fst( VectorFst<StdArc>* fst ) const {
   /*
-    Apply several optional pruning heuristics to the lattice.
+    Apply penalization, forward-backward reweighting and beam pruning.
   */
-  if( penalize==true )
+  if( penalize || penalty_delete > 0.0 || penalty_insert > 0.0 ||
+      penalty_substitute > 0.0 )
     _penalize_arcs( fst );
 
   if( fb==true )
     _forward_backward( fst );
 
-  if( nbest==1 ){
-    //If N=1 then all the remaining stuff is a waste of time.
-    //This is because the pruning heuristics are all computed
-    // *relative* to the 1-best hypothesis.  
-    //This is in contrast LMBR and arc penalization.
-    *fst = _nbest_prune( fst );
-    return;
-  }
-
-
-  if( beam.Value() != LogWeight::Zero() )
+  if( beam != TropicalWeight::Zero() )
     Prune( fst, beam );
+}
 
-  if( nbest > 1 )
+void LatticePruner::prune_fst( VectorFst<StdArc>* fst ) const {
+  /*
+    Apply several optional pruning heuristics to the lattice and extract
+    the requested N-best paths.
+  */
+  preprocess_fst( fst );
+  if( nbest > 0 )
     *fst = _nbest_prune( fst );
-
   return;
 }
 
-VectorFst<StdArc> LatticePruner::_nbest_prune( VectorFst<StdArc>* fst ){
+VectorFst<StdArc> LatticePruner::_nbest_prune( VectorFst<StdArc>* fst ) const {
   /* 
      This is just a destructive wrapper for the OpenFst ShortestPath 
      implementation.  I wish they'd implement desctructive versions of
@@ -95,7 +103,7 @@ VectorFst<StdArc> LatticePruner::_nbest_prune( VectorFst<StdArc>* fst ){
   return sfst;
 }
 
-void LatticePruner::_forward_backward( VectorFst<StdArc>* fst ){
+void LatticePruner::_forward_backward( VectorFst<StdArc>* fst ) const {
   /*
     OpenFst-based implementation of forward-backward lattice pruning based on,
        Sixtus and Ortmanns, "HIGH QUALITY WORD GRAPHS USING FORWARD-BACKWARD PRUNING", 1999
@@ -144,23 +152,27 @@ void LatticePruner::_forward_backward( VectorFst<StdArc>* fst ){
   return;
 }
 
-void LatticePruner::_penalize_arcs( VectorFst<StdArc>* fst ){
+void LatticePruner::_penalize_arcs( VectorFst<StdArc>* fst ) const {
 
   for( StateIterator<VectorFst<StdArc> > siter(*fst); !siter.Done(); siter.Next() ){
     StdArc::StateId q = siter.Value();
     for( MutableArcIterator<VectorFst<StdArc> > aiter(fst,q); !aiter.Done(); aiter.Next() ){
       StdArc     arc = aiter.Value();
-      LabelDatum* ld = &penalties[arc.ilabel];
-
-      if( ld->lhs>1 && ld->rhs>1 ){
-        arc.weight = 999; 
-      }else{
-        arc.weight = arc.weight.Value() * ld->max;
-      }
-      if( arc.weight == LogWeight::Zero() )
-        arc.weight = 999;
-      if( arc.weight != arc.weight )
-        arc.weight = 999;
+      LabelData::const_iterator pit = penalties.find(arc.ilabel);
+      if( pit == penalties.end() )
+        continue;
+      const LabelDatum& ld = pit->second;
+      double w;
+      if( penalize && ld.lhs > 1 && ld.rhs > 1 )
+        w = kForbiddenPenalty;
+      else
+        w = ApplyAlignmentPenalty(arc.weight.Value(), ld, penalize,
+                                  penalty_delete, penalty_insert,
+                                  penalty_substitute);
+      if( penalize &&
+          (w == LogWeight::Zero().Value() || !std::isfinite(w) || w != w) )
+        w = kForbiddenPenalty;
+      arc.weight = static_cast<float>(w);
       aiter.SetValue(arc);
     }
   }

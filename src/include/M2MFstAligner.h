@@ -76,6 +76,14 @@ class M2MFstAligner {
   bool penalize_em;
   bool restrict;
   bool grow;
+  bool unknown_floor;
+  double unknown_weight;
+  double smoothing;
+  double penalty_delete;
+  double penalty_insert;
+  double penalty_substitute;
+  unsigned int grow_max;
+  int num_threads;
 
   // vector<LogWeight> alpha, beta;
   // This will be used during decoding to clean the paths
@@ -83,6 +91,7 @@ class M2MFstAligner {
   // OpenFst stuff
   // These will be overwritten after each FST construction
   vector<VectorFst<LogArc> > fsas;
+  vector<double> entry_weights;
 
   // This will be maintained for the life of object
   // These symbol tables will be maintained entire life of
@@ -94,9 +103,16 @@ class M2MFstAligner {
   LabelData penalties;
   LogWeight total;
   LogWeight prevTotal;
+  double log_likelihood_;
+  double prev_log_likelihood_;
+  bool has_prev_log_likelihood_;
+  bool expectation_ran_;
 
   // Constructors
   M2MFstAligner ();
+  ~M2MFstAligner ();
+  M2MFstAligner (const M2MFstAligner&) = delete;
+  M2MFstAligner& operator= (const M2MFstAligner&) = delete;
   // Train from scratch using a dictionary
   M2MFstAligner (bool seq1_del, bool seq2_del, unsigned int seq1_max,
                  unsigned int seq2_max,
@@ -105,7 +121,8 @@ class M2MFstAligner {
                  bool penalize_em, bool restrict, bool grow);
   // We've already got a model to go on
   M2MFstAligner (string model_file, bool penalize, bool penalize_em,
-                 bool restrict);
+                 bool restrict, bool unknown_floor = false,
+                 double unknown_weight = 10.0);
 
   // Write an aligner model to disk.  Critical info is stored in the
   //  the symbol table so that it can be restored when the model is loaded.
@@ -121,14 +138,16 @@ class M2MFstAligner {
                             vector<string>* seq2);
 
   // Initialize all of the training data
-  void entry2alignfst (vector<string> seq1, vector<string> seq2);
+  void entry2alignfst (vector<string> seq1, vector<string> seq2,
+                       double weight = 1.0);
   void entry2alignfstnoinit (vector<string> seq1, vector<string> seq2,
-                             int nbest, string lattice = "");
-  void _conditional_max (bool x_given_y);
+                             int nbest, string lattice = "",
+                             double weight = 1.0);
   // The expectation routines
   void expectation ();
 
-  // The maximization routine.  Returns the change since the last iteration
+  // The maximization routine.  Returns the change in log-likelihood since
+  // the previous expectation step (0.0 before the first comparison exists).
   float maximization (bool lastiter);
 
   // Precompute the label and subsequence lengths for all possible alignment

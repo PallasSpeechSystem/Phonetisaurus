@@ -54,21 +54,28 @@ class LatticePruner {
   int               nbest;
   bool              fb;
   TropicalWeight    beam;
+  double            penalty_delete;
+  double            penalty_insert;
+  double            penalty_substitute;
 
   // Constructors
   LatticePruner ();
   // Used with M2MFstAligner we should have a symbol-based penalty model to use
   LatticePruner (LabelData _penalties, TropicalWeight _beam, int _nbest,
-                 bool _fb, bool _penalize);
+                 bool _fb, bool _penalize, double penalty_delete = 0.0,
+                 double penalty_insert = 0.0, double penalty_substitute = 0.0);
   // Otherwise just use an arbitrary lattice/WFST so no penalizing
   LatticePruner (TropicalWeight _beam, int _nbest, bool _fb);
 
-  void prune_fst (VectorFst<StdArc>* fst);
+  void prune_fst (VectorFst<StdArc>* fst) const;
+  // Apply penalization, forward-backward reweighting and beam pruning,
+  // without extracting the N-best paths.
+  void preprocess_fst (VectorFst<StdArc>* fst) const;
 
  private:
-  VectorFst<StdArc> _nbest_prune (VectorFst<StdArc>* fst);
-  void _penalize_arcs (VectorFst<StdArc>* fst);
-  void _forward_backward (VectorFst<StdArc>* fst);
+  VectorFst<StdArc> _nbest_prune (VectorFst<StdArc>* fst) const;
+  void _penalize_arcs (VectorFst<StdArc>* fst) const;
+  void _forward_backward (VectorFst<StdArc>* fst) const;
 };
 }  // namespace fst
 #endif  // SRC_INCLUDE_LATTICEPRUNER_H_

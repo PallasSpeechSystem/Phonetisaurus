@@ -56,6 +56,7 @@ EXTRA_DIST=               	                       			  \
         $(srcdir)/test/g014b2b/g014b2b.ref				  \
         $(srcdir)/test/g014b2b/g014b2b.train				  \
         $(srcdir)/test/g014b2b/g014b2b.words				  \
+        $(srcdir)/test/align/test_aligner.py				  \
         $(srcdir)/test/check-nbest-wer.py
 
 
@@ -76,6 +77,12 @@ AM_CPPFLAGS = -I$(top_srcdir)/src/3rdparty/utfcpp -I$(top_srcdir)/src -DGIT_REVI
 phonetisaurus_align_SOURCES = src/bin/phonetisaurus-align.cc src/include/PhonetisaurusRex.h src/lib/util.cc src/include/util.h src/lib/LatticePruner.cc src/include/LatticePruner.h src/lib/M2MFstAligner.cc src/include/M2MFstAligner.h
 phonetisaurus_align_CXXFLAGS = $(OPENFST_CXXFLAGS) $(UTFCPP_CXXFLAGS)
 phonetisaurus_align_LDADD = $(OPENFST_LDFLAGS)
+if WANT_OPENMP
+if OPENMP
+  phonetisaurus_align_CXXFLAGS += $(OPENMP_CXXFLAGS)
+  phonetisaurus_align_LDADD += $(OPENMP_LDFLAGS)
+endif
+endif
 
 phonetisaurus_arpa2wfst_SOURCES = src/bin/phonetisaurus-arpa2wfst.cc src/include/ARPA2WFST.h src/lib/util.cc src/include/util.h
 phonetisaurus_arpa2wfst_CXXFLAGS = $(OPENFST_CXXFLAGS) $(UTFCPP_CXXFLAGS) 
